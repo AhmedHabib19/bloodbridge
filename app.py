@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""
+BloodBridge - a complete donor/recipient blood-donation website.
+
+Stack (chosen so the project runs anywhere with zero installs):
+  Python 3 standard library (WSGI) + SQLite database + HTML/CSS.
+Run:  python3 app.py --seed        then open http://127.0.0.1:8000
+"""
+import argparse
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+from http.cookies import SimpleCookie
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+from wsgiref.simple_server import make_server
+
+BASE = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("BLOODBRIDGE_DB", BASE / "bloodbridge.db"))
+BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+# Red-cell compatibility: donor group -> recipient groups it can give to.
+CAN_GIVE_TO = {
+    "O-": BLOOD_GROUPS,
+    "O+": ["O+", "A+", "B+", "AB+"],
+    "A-": ["A-", "A+", "AB-", "AB+"],
+    "A+": ["A+", "AB+"],
+    "B-": ["B-", "B+", "AB-", "AB+"],
+    "B+": ["B+", "AB+"],
+    "AB-": ["AB-", "AB+"],
+    "AB+": ["AB+"],
+}
+DONATION_INTERVAL_DAYS = 90  # common whole-blood interval; hospitals make the final call
+
+
+def can_donate(donor_group, recipient_group):
+    return recipient_group in CAN_GIVE_TO.get(donor_group, [])
+
+
+def compatible_donor_groups(recipient_group):
+    return [g for g in BLOOD_GROUPS if can_donate(g, recipient_group)]
+
+
+def next_eligible_date(last_donation):
+    if not last_donation:
+        return None
+    try:
+        return date.fromisoformat(last_donation) + timedelta(days=DONATION_INTERVAL_DAYS)
+    except ValueError:
+        return None
+
+
+def is_eligible_today(user):
+    nxt = next_eligible_date(user["last_donation_date"])
+    return bool(user["is_available"]) and (nxt is None or nxt <= date.today())
+
+
+# ---------------------------------------------------------------- database
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(path=None):
+    global DB_PATH
+    if path:
+        DB_PATH = Path(path)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with db() as conn:
+        conn.executescript((BASE / "schema.sql").read_text(encoding="utf-8"))
+    admin_email = os.environ.get("BLOODBRIDGE_ADMIN_EMAIL")
+    admin_password = os.environ.get("BLOODBRIDGE_ADMIN_PASSWORD")
+    if admin_email and admin_password:
+        create_user("Administrator", admin_email, admin_password, "admin", "", "", None, ignore_existing=True)
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2_sha256$200000${salt}${digest}"
+
+
+def verify_password(password, stored):
+    try:
+        _, iterations, salt, digest = stored.split("$")
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt), int(iterations)).hex()
+        return hmac.compare_digest(candidate, digest)
+    except (ValueError, AttributeError):
+        return False
+
+
+def create_user(name, email, password, role, phone, city, blood_group, ignore_existing=False):
+    with db() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO users(name,email,password_hash,role,phone,city,blood_group) VALUES(?,?,?,?,?,?,?)",
+                (name.strip(), email.strip().lower(), hash_password(password), role,
+                 phone.strip(), city.strip(), blood_group))
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            if ignore_existing:
+                return None
+            raise
+
+
+def seed_demo():
+    """Demo accounts + sample data so the site can be presented immediately."""
+    init_db()
+    demo = [
+        ("Ayesha Khan (demo donor)", "donor@bloodbridge.local", "demo1234", "donor",
+         "0300-1111111", "Karachi", "O-"),
+        ("Bilal Ahmed (demo donor)", "donor2@bloodbridge.local", "demo1234", "donor",
+         "0300-2222222", "Lahore", "A+"),
+        ("Fatima Noor (demo recipient)", "recipient@bloodbridge.local", "demo1234", "recipient",
+         "0300-3333333", "Karachi", None),
+        ("BloodBridge Admin (demo)", "admin@bloodbridge.local", "admin1234", "admin",
+         "", "Karachi", None),
+    ]
+    ids = {}
+    for name, email, pw, role, phone, city, group in demo:
+        uid = create_user(name, email, pw, role, phone, city, group, ignore_existing=True)
+        if uid is None:
+            with db() as conn:
+                uid = conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
+        ids[email] = uid
+    with db() as conn:
+        if conn.execute("SELECT COUNT(*) c FROM blood_requests").fetchone()["c"] == 0:
+            soon = (date.today() + timedelta(days=2)).isoformat()
+            later = (date.today() + timedelta(days=6)).isoformat()
+            conn.executemany(
+                """INSERT INTO blood_requests(recipient_id,patient_name,blood_group,units_needed,
+                   hospital,city,urgency,needed_by,contact_phone,notes)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                [(ids["recipient@bloodbridge.local"], "Demo patient", "O-", 2,
+                  "City Hospital (demo)", "Karachi", "urgent", soon, "0300-3333333",
+                  "Sample request created by --seed. Replace with real data."),
+                 (ids["recipient@bloodbridge.local"], "Demo patient 2", "A+", 1,
+                  "General Hospital (demo)", "Lahore", "normal", later, "0300-3333333",
+                  "Sample request created by --seed.")])
+    print("Seeded demo data. Logins: donor@bloodbridge.local / demo1234, "
+          "recipient@bloodbridge.local / demo1234, admin@bloodbridge.local / admin1234")
+
+
+# ---------------------------------------------------------------- helpers
+def esc(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def first(form, key, default=""):
+    values = form.get(key, [default])
+    return values[0].strip() if values else default
+
+
+class Response:
+    def __init__(self, body, status="200 OK", content_type="text/html; charset=utf-8", headers=None):
+        self.body = body.encode() if isinstance(body, str) else body
+        self.status = status
+        self.headers = [("Content-Type", content_type),
+                        ("Content-Length", str(len(self.body))),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("X-Frame-Options", "DENY"),
+                        ("Referrer-Policy", "same-origin")] + (headers or [])
+
+
+def redirect(location, headers=None):
+    return Response("", "303 See Other", headers=[("Location", location)] + (headers or []))
+
+
+def current_user(environ):
+    cookie = SimpleCookie(environ.get("HTTP_COOKIE", ""))
+    morsel = cookie.get("bb_session")
+    if not morsel:
+        return None, None
+    token_hash = hashlib.sha256(morsel.value.encode()).hexdigest()
+    with db() as conn:
+        row = conn.execute(
+            """SELECT u.*, s.csrf_token FROM sessions s JOIN users u ON u.id=s.user_id
+               WHERE s.token_hash=? AND s.expires_at > datetime('now') AND u.is_active=1""",
+            (token_hash,)).fetchone()
+    return (row, row["csrf_token"]) if row else (None, None)
+
+
+def layout(title, body, user=None, flash=""):
+    nav = ['<a href="/">Home</a>', '<a href="/donors">Find donors</a>',
+           '<a href="/requests">Blood requests</a>']
+    if user:
+        nav.append('<a href="/dashboard">Dashboard</a>')
+        if user["role"] == "recipient":
+            nav.append('<a href="/requests/new" class="btn small">Request blood</a>')
+        if user["role"] == "admin":
+            nav.append('<a href="/admin">Admin</a>')
+        nav.append(f'<span class="who">{esc(user["name"])} · {esc(user["role"])}</span>')
+        nav.append('<form method="post" action="/logout" class="inline">'
+                   '<button class="linkbtn" type="submit">Log out</button></form>')
+    else:
+        nav += ['<a href="/login">Log in</a>', '<a href="/register" class="btn small">Register</a>']
+    flash_html = f'<div class="flash">{esc(flash)}</div>' if flash else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)} · BloodBridge</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><header><a class="logo" href="/">🩸 BloodBridge</a><nav>{''.join(nav)}</nav></header>
+<main>{flash_html}{body}</main>
+<footer>BloodBridge connects donors and recipients. Always confirm blood group, screening and
+eligibility with the hospital/blood bank — this site does not replace medical checks.</footer>
+</body></html>"""
+
+
+def options(values, selected="", labels=None):
+    out = []
+    for v in values:
+        label = (labels or {}).get(v, v)
+        out.append(f'<option value="{esc(v)}"{" selected" if v == selected else ""}>{esc(label)}</option>')
+    return "".join(out)
+
+
+def request_card(r, user=None):
+    urgency = esc(r["urgency"])
+    return f"""<article class="card request">
+      <div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
+      <span class="badge {urgency}">{urgency}</span><span class="badge">{esc(r['status'])}</span></div>
+      <h3>{esc(r['units_needed'])} unit(s) needed in {esc(r['city'])}</h3>
+      <p>{esc(r['hospital'])} · needed by <strong>{esc(r['needed_by'])}</strong></p>
+      <p class="muted">{esc(r['notes'][:140])}</p>
+      <a class="btn small" href="/requests/{r['id']}">View request</a></article>"""
+
+
+def donor_card(d, show_phone=False):
+    eligible = is_eligible_today(d)
+    nxt = next_eligible_date(d["last_donation_date"])
+    status = "Available now" if eligible else (
+        f"Next eligible {nxt.isoformat()}" if nxt and nxt > date.today() else "Not available")
+    phone = f'<p>📞 {esc(d["phone"])}</p>' if show_phone and d["phone"] else ""
+    return f"""<article class="card"><div class="cardtop"><span class="blood">{esc(d['blood_group'])}</span>
+      <span class="badge {'ok' if eligible else ''}">{esc(status)}</span></div>
+      <h3>{esc(d['name'])}</h3><p>{esc(d['city'])}</p>{phone}</article>"""
+
+
+# ---------------------------------------------------------------- pages
+def home(user, flash):
+    with db() as conn:
+        stats = {
+            "donors": conn.execute("SELECT COUNT(*) c FROM users WHERE role='donor' AND is_active=1").fetchone()["c"],
+            "available": conn.execute(
+                "SELECT COUNT(*) c FROM users WHERE role='donor' AND is_active=1 AND is_available=1").fetchone()["c"],
+            "open": conn.execute("SELECT COUNT(*) c FROM blood_requests WHERE status='open'").fetchone()["c"],
+            "fulfilled": conn.execute(
+                "SELECT COUNT(*) c FROM blood_requests WHERE status='fulfilled'").fetchone()["c"],
+        }
+        urgent = conn.execute(
+            """SELECT * FROM blood_requests WHERE status='open'
+               ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                        needed_by LIMIT 6""").fetchall()
+    cards = "".join(request_card(r, user) for r in urgent) or \
+        '<p class="muted">No open requests yet. Register as a recipient to post the first one.</p>'
+    body = f"""<section class="hero"><h1>One donation can bridge the gap.</h1>
+    <p>BloodBridge connects <strong>donors</strong> with <strong>people who need blood</strong> —
+    search by blood group and city, post an urgent request, and get matched with compatible donors.</p>
+    <p><a class="btn" href="/register?role=donor">Register as a donor</a>
+       <a class="btn alt" href="/register?role=recipient">I need blood</a></p></section>
+    <section class="stats">
+      <div><strong>{stats['donors']}</strong><span>registered donors</span></div>
+      <div><strong>{stats['available']}</strong><span>available donors</span></div>
+      <div><strong>{stats['open']}</strong><span>open requests</span></div>
+      <div><strong>{stats['fulfilled']}</strong><span>fulfilled requests</span></div></section>
+    <h2>How it works</h2><section class="grid3">
+      <article class="card"><h3>1. Register</h3><p>Choose donor or recipient and add your city
+      (donors also add blood group and availability).</p></article>
+      <article class="card"><h3>2. Match</h3><p>Recipients post a request; BloodBridge shows
+      compatible donors (e.g. O− can give to everyone) and donors see requests they can fill.</p></article>
+      <article class="card"><h3>3. Connect safely</h3><p>Contact details are shared only after a
+      donor responds, and the hospital confirms screening and eligibility.</p></article></section>
+    <h2>Most urgent open requests</h2><section class="grid">{cards}</section>"""
+    return Response(layout("Home", body, user, flash))
+
+
+def donors_page(user, query, flash):
+    group = first(query, "blood_group")
+    compatible_for = first(query, "compatible_for")
+    city = first(query, "city")
+    sql = "SELECT * FROM users WHERE role='donor' AND is_active=1"
+    params = []
+    if compatible_for in BLOOD_GROUPS:
+        groups = compatible_donor_groups(compatible_for)
+        sql += f" AND blood_group IN ({','.join('?' * len(groups))})"
+        params += groups
+    elif group in BLOOD_GROUPS:
+        sql += " AND blood_group=?"
+        params.append(group)
+    if city:
+        sql += " AND city LIKE ?"
+        params.append(f"%{city}%")
+    sql += " ORDER BY is_available DESC, city, name LIMIT 100"
+    with db() as conn:
+        donors = conn.execute(sql, params).fetchall()
+    show_phone = bool(user and user["role"] in ("recipient", "admin"))
+    cards = "".join(donor_card(d, show_phone) for d in donors) or \
+        '<p class="muted">No donors match that search yet.</p>'
+    note = "" if show_phone else '<p class="muted">Phone numbers are shown to logged-in recipients only, to protect donor privacy.</p>'
+    body = f"""<h1>Find a donor</h1>{note}
+    <form class="filters" method="get" action="/donors">
+      <label>Exact group <select name="blood_group"><option value="">Any</option>{options(BLOOD_GROUPS, group)}</select></label>
+      <label>Compatible for patient <select name="compatible_for"><option value="">—</option>{options(BLOOD_GROUPS, compatible_for)}</select></label>
+      <label>City <input name="city" value="{esc(city)}" placeholder="e.g. Karachi"></label>
+      <button class="btn" type="submit">Search</button></form>
+    <section class="grid">{cards}</section>"""
+    return Response(layout("Find donors", body, user, flash))
+
+
+def requests_page(user, query, flash):
+    group, city, urgency = first(query, "blood_group"), first(query, "city"), first(query, "urgency")
+    sql = "SELECT * FROM blood_requests WHERE status='open'"
+    params = []
+    if group in BLOOD_GROUPS:
+        sql += " AND blood_group=?"; params.append(group)
+    if city:
+        sql += " AND city LIKE ?"; params.append(f"%{city}%")
+    if urgency in ("normal", "urgent", "critical"):
+        sql += " AND urgency=?"; params.append(urgency)
+    sql += """ ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+               needed_by LIMIT 100"""
+    with db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    cards = "".join(request_card(r, user) for r in rows) or '<p class="muted">No open requests match.</p>'
+    body = f"""<h1>Blood requests</h1>
+    <form class="filters" method="get" action="/requests">
+      <label>Blood group <select name="blood_group"><option value="">Any</option>{options(BLOOD_GROUPS, group)}</select></label>
+      <label>Urgency <select name="urgency"><option value="">Any</option>{options(['critical','urgent','normal'], urgency)}</select></label>
+      <label>City <input name="city" value="{esc(city)}"></label>
+      <button class="btn" type="submit">Filter</button></form>
+    <section class="grid">{cards}</section>"""
+    return Response(layout("Blood requests", body, user, flash))
+
+
+def auth_page(kind, user, flash, query=None, error=""):
+    role = first(query or {}, "role", "donor")
+    if kind == "register":
+        body = f"""<h1>Create your account</h1>{f'<div class="error">{esc(error)}</div>' if error else ''}
+        <form class="form" method="post" action="/register">
+          <label>I am a <select name="role">{options(['donor','recipient'], role,
+            {'donor':'Donor — I can give blood','recipient':'Recipient — I need blood'})}</select></label>
+          <label>Full name <input name="name" required maxlength="120"></label>
+          <label>Email <input name="email" type="email" required></label>
+          <label>Password (8+ characters) <input name="password" type="password" required minlength="8"></label>
+          <label>Phone <input name="phone" required maxlength="30" placeholder="03xx-xxxxxxx"></label>
+          <label>City <input name="city" required maxlength="80"></label>
+          <label>Blood group (donors) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
+          <button class="btn" type="submit">Register</button>
+          <p class="muted">Already registered? <a href="/login">Log in</a></p></form>"""
+        return Response(layout("Register", body, user, flash))
+    body = f"""<h1>Welcome back</h1>{f'<div class="error">{esc(error)}</div>' if error else ''}
+    <form class="form" method="post" action="/login">
+      <label>Email <input name="email" type="email" required></label>
+      <label>Password <input name="password" type="password" required></label>
+      <button class="btn" type="submit">Log in</button>
+      <p class="muted">New here? <a href="/register">Create an account</a></p></form>"""
+    return Response(layout("Log in", body, user, flash))
+
+
+def dashboard(user, csrf, flash):
+    with db() as conn:
+        if user["role"] == "donor":
+            groups = [g for g in BLOOD_GROUPS if can_donate(user["blood_group"], g)] \
+                if user["blood_group"] else []
+            matching = conn.execute(
+                f"""SELECT * FROM blood_requests WHERE status='open'
+                    AND blood_group IN ({','.join('?' * len(groups)) or "''"})
+                    ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                    needed_by LIMIT 12""", groups).fetchall() if groups else []
+            mine = conn.execute(
+                """SELECT r.*, d.status AS response_status FROM donor_responses d
+                   JOIN blood_requests r ON r.id=d.request_id WHERE d.donor_id=?
+                   ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
+            nxt = next_eligible_date(user["last_donation_date"])
+            body = f"""<h1>Donor dashboard</h1>
+            <p>Your group: <span class="blood">{esc(user['blood_group'] or '—')}</span>
+               · {esc(user['city'])} · {'Available' if user['is_available'] else 'Not available'}
+               {f'· Next eligible {nxt.isoformat()}' if nxt else ''}</p>
+            <p><a class="btn small" href="/profile">Update availability / profile</a></p>
+            <h2>Requests you can help with</h2>
+            <section class="grid">{''.join(request_card(r, user) for r in matching) or '<p class="muted">No matching open requests right now.</p>'}</section>
+            <h2>Your responses</h2><section class="grid">
+            {''.join(request_card(r, user) for r in mine) or '<p class="muted">You have not responded to a request yet.</p>'}</section>"""
+        elif user["role"] == "recipient":
+            mine = conn.execute(
+                """SELECT r.*, (SELECT COUNT(*) FROM donor_responses d
+                   WHERE d.request_id=r.id AND d.status='offered') AS offers
+                   FROM blood_requests r WHERE recipient_id=? ORDER BY created_at DESC""",
+                (user["id"],)).fetchall()
+            rows = "".join(
+                f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
+                <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
+                <span class="badge">{esc(r['status'])}</span></div>
+                <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
+                <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
+                <a class="btn small" href="/requests/{r['id']}">Manage</a></article>""" for r in mine)
+            body = f"""<h1>Recipient dashboard</h1>
+            <p><a class="btn" href="/requests/new">+ Post a blood request</a>
+               <a class="btn alt" href="/donors">Search donors</a></p>
+            <h2>Your requests</h2><section class="grid">{rows or '<p class="muted">No requests yet.</p>'}</section>"""
+        else:
+            body = """<h1>Admin dashboard</h1><p><a class="btn" href="/admin">Open admin panel</a></p>"""
+    return Response(layout("Dashboard", body, user, flash))
+
+
+def new_request_page(user, csrf, flash, error=""):
+    today = date.today().isoformat()
+    body = f"""<h1>Request blood</h1>{f'<div class="error">{esc(error)}</div>' if error else ''}
+    <form class="form" method="post" action="/requests/new">
+      <input type="hidden" name="csrf" value="{esc(csrf)}">
+      <label>Patient name <input name="patient_name" required maxlength="120"></label>
+      <label>Blood group needed <select name="blood_group" required>{options(BLOOD_GROUPS)}</select></label>
+      <label>Units needed <input name="units_needed" type="number" min="1" max="20" value="1" required></label>
+      <label>Hospital / blood bank <input name="hospital" required maxlength="160"></label>
+      <label>City <input name="city" required maxlength="80" value="{esc(user['city'])}"></label>
+      <label>Urgency <select name="urgency">{options(['normal','urgent','critical'])}</select></label>
+      <label>Needed by <input name="needed_by" type="date" min="{today}" value="{today}" required></label>
+      <label>Contact phone (shared with donors who respond)
+        <input name="contact_phone" required maxlength="30" value="{esc(user['phone'])}"></label>
+      <label>Notes <textarea name="notes" rows="3" maxlength="600"
+        placeholder="Ward, timing, replacement-donor details…"></textarea></label>
+      <button class="btn" type="submit">Post request</button></form>"""
+    return Response(layout("Request blood", body, user, flash))
+
+
+def request_detail(user, csrf, request_id, flash):
+    with db() as conn:
+        r = conn.execute(
+            """SELECT r.*, u.name AS recipient_name FROM blood_requests r
+               JOIN users u ON u.id=r.recipient_id WHERE r.id=?""", (request_id,)).fetchone()
+        if not r:
+            return Response(layout("Not found", "<h1>Request not found</h1>", user), "404 Not Found")
+        responses = conn.execute(
+            """SELECT d.*, u.name, u.phone, u.blood_group, u.city FROM donor_responses d
+               JOIN users u ON u.id=d.donor_id WHERE d.request_id=? ORDER BY d.created_at""",
+            (request_id,)).fetchall()
+        groups = compatible_donor_groups(r["blood_group"])
+        donors = conn.execute(
+            f"""SELECT * FROM users WHERE role='donor' AND is_active=1 AND is_available=1
+                AND blood_group IN ({','.join('?' * len(groups))})
+                ORDER BY city=? DESC, blood_group=? DESC, name LIMIT 12""",
+            (*groups, r["city"], r["blood_group"])).fetchall()
+    is_owner = user and (user["id"] == r["recipient_id"] or user["role"] == "admin")
+    my_response = next((x for x in responses if user and x["donor_id"] == user["id"]), None)
+    actions = ""
+    if user and user["role"] == "donor" and r["status"] == "open":
+        if my_response and my_response["status"] == "offered":
+            actions = f"""<div class="notice">You offered to donate. Contact: <strong>{esc(r['contact_phone'])}</strong>
+              <form method="post" action="/requests/{r['id']}/withdraw">
+              <input type="hidden" name="csrf" value="{esc(csrf)}">
+              <button class="btn alt" type="submit">Withdraw offer</button></form></div>"""
+        else:
+            warn = ""
+            if user["blood_group"] and not can_donate(user["blood_group"], r["blood_group"]):
+                warn = f'<p class="error">Your group {esc(user["blood_group"])} is not normally compatible with {esc(r["blood_group"])} for red cells. The hospital may still accept a replacement donation — please confirm with them.</p>'
+            if not is_eligible_today(user):
+                nxt = next_eligible_date(user["last_donation_date"])
+                warn += f'<p class="error">You may not be eligible yet{f" (next eligible {nxt.isoformat()})" if nxt else ""}. Please confirm with the blood bank.</p>'
+            actions = f"""{warn}<form class="form" method="post" action="/requests/{r['id']}/respond">
+              <input type="hidden" name="csrf" value="{esc(csrf)}">
+              <label>Message to recipient <input name="message" maxlength="300"
+                placeholder="I can reach the hospital by 6 pm"></label>
+              <button class="btn" type="submit">🩸 I can donate</button></form>"""
+    elif not user:
+        actions = '<p><a class="btn" href="/login">Log in as a donor to respond</a></p>'
+    owner_html = ""
+    if is_owner:
+        resp = "".join(
+            f"""<article class="card"><h3>{esc(x['name'])} <span class="blood">{esc(x['blood_group'])}</span></h3>
+            <p>{esc(x['city'])} · 📞 {esc(x['phone'])} · {esc(x['status'])}</p>
+            <p class="muted">{esc(x['message'])}</p></article>""" for x in responses)
+        donor_cards = "".join(donor_card(d, show_phone=True) for d in donors)
+        owner_html = f"""<h2>Donor offers ({len(responses)})</h2>
+          <section class="grid">{resp or '<p class="muted">No offers yet.</p>'}</section>
+          <h2>Compatible available donors</h2>
+          <section class="grid">{donor_cards or '<p class="muted">None found yet — share this request.</p>'}</section>
+          <h2>Update status</h2><form class="filters" method="post" action="/requests/{r['id']}/status">
+            <input type="hidden" name="csrf" value="{esc(csrf)}">
+            <select name="status">{options(['open','fulfilled','cancelled'], r['status'])}</select>
+            <button class="btn" type="submit">Save status</button></form>"""
+    body = f"""<p><a href="/requests">← All requests</a></p>
+    <section class="hero small"><span class="blood big">{esc(r['blood_group'])}</span>
+    <h1>{esc(r['units_needed'])} unit(s) needed in {esc(r['city'])}</h1>
+    <p><span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
+       <span class="badge">{esc(r['status'])}</span></p>
+    <p>{esc(r['hospital'])} · needed by <strong>{esc(r['needed_by'])}</strong></p>
+    <p>{esc(r['notes'])}</p></section>{actions}{owner_html}"""
+    return Response(layout("Blood request", body, user, flash))
+
+
+def profile_page(user, csrf, flash):
+    body = f"""<h1>Your profile</h1><form class="form" method="post" action="/profile">
+      <input type="hidden" name="csrf" value="{esc(csrf)}">
+      <label>Name <input name="name" required value="{esc(user['name'])}"></label>
+      <label>Phone <input name="phone" value="{esc(user['phone'])}"></label>
+      <label>City <input name="city" value="{esc(user['city'])}"></label>
+      <label>Blood group <select name="blood_group"><option value="">—</option>
+        {options(BLOOD_GROUPS, user['blood_group'] or '')}</select></label>
+      <label>Last donation date <input name="last_donation_date" type="date"
+        value="{esc(user['last_donation_date'] or '')}"></label>
+      <label class="check"><input type="checkbox" name="is_available" value="1"
+        {'checked' if user['is_available'] else ''}> I am available to donate</label>
+      <button class="btn" type="submit">Save profile</button></form>"""
+    return Response(layout("Profile", body, user, flash))
+
+
+def admin_page(user, csrf, flash):
+    with db() as conn:
+        users = conn.execute("SELECT * FROM users ORDER BY created_at DESC LIMIT 200").fetchall()
+        reqs = conn.execute("SELECT * FROM blood_requests ORDER BY created_at DESC LIMIT 200").fetchall()
+    user_rows = "".join(
+        f"""<tr><td>{esc(u['name'])}</td><td>{esc(u['email'])}</td><td>{esc(u['role'])}</td>
+        <td>{esc(u['blood_group'] or '—')}</td><td>{esc(u['city'])}</td>
+        <td>{'active' if u['is_active'] else 'blocked'}</td>
+        <td><form method="post" action="/admin/users/{u['id']}/toggle">
+        <input type="hidden" name="csrf" value="{esc(csrf)}">
+        <button class="linkbtn" type="submit">{'Block' if u['is_active'] else 'Unblock'}</button>
+        </form></td></tr>""" for u in users)
+    req_rows = "".join(
+        f"""<tr><td><a href="/requests/{r['id']}">#{r['id']}</a></td><td>{esc(r['blood_group'])}</td>
+        <td>{esc(r['city'])}</td><td>{esc(r['urgency'])}</td><td>{esc(r['status'])}</td>
+        <td>{esc(r['needed_by'])}</td></tr>""" for r in reqs)
+    body = f"""<h1>Admin panel</h1><h2>Users</h2><div class="tablewrap"><table>
+      <tr><th>Name</th><th>Email</th><th>Role</th><th>Group</th><th>City</th><th>Status</th><th></th></tr>
+      {user_rows}</table></div><h2>Requests</h2><div class="tablewrap"><table>
+      <tr><th>ID</th><th>Group</th><th>City</th><th>Urgency</th><th>Status</th><th>Needed by</th></tr>
+      {req_rows}</table></div>"""
+    return Response(layout("Admin", body, user, flash))
+
+
+# ---------------------------------------------------------------- router
+def make_session(user_id):
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(24)
+    expires = (datetime.now(timezone.utc) + timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+    with db() as conn:
+        conn.execute("INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)",
+                     (hashlib.sha256(token.encode()).hexdigest(), user_id, csrf, expires))
+    return f"bb_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+
+
+def application(environ, start_response):
+    init_db()
+    method = environ.get("REQUEST_METHOD", "GET")
+    parsed = urlparse(environ.get("PATH_INFO", "/"))
+    path = parsed.path.rstrip("/") or "/"
+    query = parse_qs(environ.get("QUERY_STRING", ""))
+    flash = first(query, "msg")
+    user, csrf = current_user(environ)
+    form = {}
+    if method == "POST":
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        form = parse_qs(environ["wsgi.input"].read(length).decode("utf-8", "replace"))
+
+    def require_login():
+        return None if user else redirect("/login?msg=" + quote("Please log in first."))
+
+    def check_csrf():
+        return user and hmac.compare_digest(first(form, "csrf"), csrf or "")
+
+    try:
+        if path == "/static/style.css":
+            css = (BASE / "static" / "style.css").read_bytes()
+            resp = Response(css, content_type="text/css; charset=utf-8")
+        elif path == "/health":
+            resp = Response(json.dumps({"status": "ok", "app": "BloodBridge"}),
+                            content_type="application/json")
+        elif path in ("/api/donors", "/api/requests"):
+            with db() as conn:
+                if path == "/api/donors":
+                    rows = conn.execute(
+                        """SELECT name,city,blood_group,is_available,last_donation_date FROM users
+                           WHERE role='donor' AND is_active=1 ORDER BY city,name LIMIT 200""").fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT id,blood_group,units_needed,hospital,city,urgency,needed_by,status
+                           FROM blood_requests WHERE status='open' ORDER BY needed_by LIMIT 200""").fetchall()
+            resp = Response(json.dumps([dict(r) for r in rows]), content_type="application/json")
+        elif method == "GET" and path == "/":
+            resp = home(user, flash)
+        elif method == "GET" and path == "/donors":
+            resp = donors_page(user, query, flash)
+        elif method == "GET" and path == "/requests":
+            resp = requests_page(user, query, flash)
+        elif method == "GET" and path == "/register":
+            resp = auth_page("register", user, flash, query)
+        elif method == "GET" and path == "/login":
+            resp = auth_page("login", user, flash, query)
+        elif method == "POST" and path == "/register":
+            role = first(form, "role")
+            group = first(form, "blood_group") or None
+            email = first(form, "email").lower()
+            password = first(form, "password")
+            error = ""
+            if role not in ("donor", "recipient"):
+                error = "Choose donor or recipient."
+            elif not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+                error = "Enter a valid email address."
+            elif len(password) < 8:
+                error = "Password must be at least 8 characters."
+            elif role == "donor" and group not in BLOOD_GROUPS:
+                error = "Donors must select a blood group."
+            elif not all(first(form, k) for k in ("name", "phone", "city")):
+                error = "Name, phone and city are required."
+            if error:
+                resp = auth_page("register", user, "", error=error)
+            else:
+                try:
+                    uid = create_user(first(form, "name"), email, password, role,
+                                      first(form, "phone"), first(form, "city"),
+                                      group if role == "donor" else group)
+                    resp = redirect("/dashboard?msg=" + quote("Welcome to BloodBridge!"),
+                                    [("Set-Cookie", make_session(uid))])
+                except sqlite3.IntegrityError:
+                    resp = auth_page("register", user, "", error="That email is already registered. Log in instead.")
+        elif method == "POST" and path == "/login":
+            with db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE email=?",
+                                   (first(form, "email").lower(),)).fetchone()
+            if row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]):
+                resp = redirect("/dashboard", [("Set-Cookie", make_session(row["id"]))])
+            else:
+                resp = auth_page("login", user, "", error="Invalid email/password, or the account is blocked.")
+        elif method == "POST" and path == "/logout":
+            cookie = SimpleCookie(environ.get("HTTP_COOKIE", ""))
+            if cookie.get("bb_session"):
+                with db() as conn:
+                    conn.execute("DELETE FROM sessions WHERE token_hash=?",
+                                 (hashlib.sha256(cookie["bb_session"].value.encode()).hexdigest(),))
+            resp = redirect("/", [("Set-Cookie", "bb_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")])
+        elif method == "GET" and path == "/dashboard":
+            resp = require_login() or dashboard(user, csrf, flash)
+        elif method == "GET" and path == "/profile":
+            resp = require_login() or profile_page(user, csrf, flash)
+        elif method == "POST" and path == "/profile":
+            if not user or not check_csrf():
+                resp = redirect("/login")
+            else:
+                group = first(form, "blood_group") or None
+                if user["role"] == "donor" and group not in BLOOD_GROUPS:
+                    resp = redirect("/profile?msg=" + quote("Donors need a blood group."))
+                else:
+                    with db() as conn:
+                        conn.execute(
+                            """UPDATE users SET name=?,phone=?,city=?,blood_group=?,
+                               last_donation_date=?,is_available=? WHERE id=?""",
+                            (first(form, "name"), first(form, "phone"), first(form, "city"), group,
+                             first(form, "last_donation_date") or None,
+                             1 if first(form, "is_available") else 0, user["id"]))
+                    resp = redirect("/dashboard?msg=" + quote("Profile saved."))
+        elif method == "GET" and path == "/requests/new":
+            if not user:
+                resp = redirect("/login?msg=" + quote("Log in as a recipient to request blood."))
+            elif user["role"] != "recipient":
+                resp = redirect("/dashboard?msg=" + quote("Only recipient accounts post blood requests."))
+            else:
+                resp = new_request_page(user, csrf, flash)
+        elif method == "POST" and path == "/requests/new":
+            if not user or user["role"] != "recipient" or not check_csrf():
+                resp = redirect("/login")
+            else:
+                try:
+                    units = int(first(form, "units_needed", "1"))
+                    needed = date.fromisoformat(first(form, "needed_by"))
+                    if first(form, "blood_group") not in BLOOD_GROUPS or not (1 <= units <= 20):
+                        raise ValueError
+                    if needed < date.today():
+                        raise ValueError("past")
+                    if not all(first(form, k) for k in
+                               ("patient_name", "hospital", "city", "contact_phone")):
+                        raise ValueError
+                except ValueError:
+                    resp = new_request_page(user, csrf, "", "Check the form: valid group, 1–20 units, and a needed-by date today or later.")
+                else:
+                    with db() as conn:
+                        cur = conn.execute(
+                            """INSERT INTO blood_requests(recipient_id,patient_name,blood_group,
+                               units_needed,hospital,city,urgency,needed_by,contact_phone,notes)
+                               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                            (user["id"], first(form, "patient_name"), first(form, "blood_group"),
+                             units, first(form, "hospital"), first(form, "city"),
+                             first(form, "urgency") if first(form, "urgency") in
+                             ("normal", "urgent", "critical") else "normal",
+                             needed.isoformat(), first(form, "contact_phone"), first(form, "notes")))
+                    resp = redirect(f"/requests/{cur.lastrowid}?msg=" +
+                                    quote("Request posted. Compatible donors are listed below."))
+        elif method == "GET" and re.fullmatch(r"/requests/\d+", path):
+            resp = request_detail(user, csrf, int(path.rsplit("/", 1)[1]), flash)
+        elif method == "POST" and re.fullmatch(r"/requests/\d+/(respond|withdraw|status)", path):
+            request_id = int(path.split("/")[2])
+            action = path.rsplit("/", 1)[1]
+            if not user or not check_csrf():
+                resp = redirect("/login")
+            elif action == "respond" and user["role"] == "donor":
+                with db() as conn:
+                    conn.execute(
+                        """INSERT INTO donor_responses(request_id,donor_id,message) VALUES(?,?,?)
+                           ON CONFLICT(request_id,donor_id) DO UPDATE SET
+                           message=excluded.message,status='offered'""",
+                        (request_id, user["id"], first(form, "message")))
+                resp = redirect(f"/requests/{request_id}?msg=" + quote("Thank you! The recipient can now see your offer and phone number."))
+            elif action == "withdraw" and user["role"] == "donor":
+                with db() as conn:
+                    conn.execute("UPDATE donor_responses SET status='withdrawn' WHERE request_id=? AND donor_id=?",
+                                 (request_id, user["id"]))
+                resp = redirect(f"/requests/{request_id}?msg=" + quote("Offer withdrawn."))
+            elif action == "status":
+                status = first(form, "status")
+                with db() as conn:
+                    req = conn.execute("SELECT recipient_id FROM blood_requests WHERE id=?",
+                                       (request_id,)).fetchone()
+                    if req and status in ("open", "fulfilled", "cancelled") and \
+                            (req["recipient_id"] == user["id"] or user["role"] == "admin"):
+                        conn.execute("UPDATE blood_requests SET status=?,updated_at=datetime('now') WHERE id=?",
+                                     (status, request_id))
+                        if status == "fulfilled":
+                            conn.execute(
+                                """UPDATE users SET last_donation_date=date('now') WHERE id IN
+                                   (SELECT donor_id FROM donor_responses
+                                    WHERE request_id=? AND status='offered')""", (request_id,))
+                resp = redirect(f"/requests/{request_id}?msg=" + quote("Status updated."))
+            else:
+                resp = redirect("/dashboard?msg=" + quote("That action is not available for your role."))
+        elif method == "GET" and path == "/admin":
+            resp = admin_page(user, csrf, flash) if user and user["role"] == "admin" \
+                else redirect("/login?msg=" + quote("Admin login required."))
+        elif method == "POST" and re.fullmatch(r"/admin/users/\d+/toggle", path):
+            if not user or user["role"] != "admin" or not check_csrf():
+                resp = redirect("/login")
+            else:
+                target = int(path.split("/")[3])
+                with db() as conn:
+                    if target != user["id"]:
+                        conn.execute("UPDATE users SET is_active=1-is_active WHERE id=?", (target,))
+                resp = redirect("/admin?msg=" + quote("User status updated."))
+        else:
+            resp = Response(layout("Not found", "<h1>Page not found</h1><p><a href='/'>Go home</a></p>", user),
+                            "404 Not Found")
+    except Exception as exc:  # keep the demo alive; log details server-side
+        print(f"ERROR {method} {path}: {exc!r}")
+        resp = Response(layout("Error", "<h1>Something went wrong</h1><p>Please try again.</p>", user),
+                        "500 Internal Server Error")
+    start_response(resp.status, resp.headers)
+    return [resp.body]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BloodBridge website")
+    # Hosting platforms (Render, Railway, ...) set PORT and need host 0.0.0.0.
+    # Locally these defaults still work: open http://127.0.0.1:8000
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    parser.add_argument("--seed", action="store_true", help="create demo accounts and sample requests")
+    args = parser.parse_args()
+    init_db()
+    if args.seed or os.environ.get("SEED_DEMO") == "1":
+        seed_demo()
+    print(f"BloodBridge running at http://{args.host}:{args.port}  (database: {DB_PATH})", flush=True)
+    from socketserver import ThreadingMixIn
+    from wsgiref.simple_server import WSGIServer
+
+    class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+
+    with make_server(args.host, args.port, application, server_class=ThreadingWSGIServer) as server:
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

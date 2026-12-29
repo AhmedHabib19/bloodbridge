@@ -1,0 +1,5 @@
+# Database file is created automatically when the app runs — don't upload it
+bloodbridge.db
+__pycache__/
+*.pyc
+.env
