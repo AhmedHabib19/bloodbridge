@@ -299,7 +299,8 @@ def donor_card(d, show_phone=False):
     phone = f'<p>📞 {esc(d["phone"])}</p>' if show_phone and d["phone"] else ""
     return f"""<article class="card"><div class="cardtop"><span class="blood">{esc(d['blood_group'])}</span>
       <span class="badge {'ok' if eligible else ''}">{esc(status)}</span></div>
-      <h3>{esc(d['name'])}</h3><p>{esc(d['city'])}</p>{phone}</article>"""
+      <h3>{esc(d['name'])}</h3><p>{esc(d['city'])}</p>{phone}
+      <p><a class="btn small" href="/donors/{d['id']}">👁 View &amp; contact donor</a></p></article>"""
 
 
 # ---------------------------------------------------------------- pages
@@ -452,6 +453,46 @@ def verify_page(email="", flash="", error="", demo_code=""):
     return Response(layout("Verify account", body, None, flash))
 
 
+def donor_detail(user, donor_id, flash):
+    with db() as conn:
+        d = conn.execute(
+            """SELECT * FROM users WHERE id=? AND role!='admin'
+               AND blood_group IS NOT NULL AND is_active=1""", (donor_id,)).fetchone()
+    if not d:
+        return Response(layout("Not found", "<h1>Donor not found</h1>", user), "404 Not Found")
+    eligible = is_eligible_today(d)
+    nxt = next_eligible_date(d["last_donation_date"])
+    status = "✅ Available to donate now" if eligible else (
+        f"Next eligible {nxt.isoformat()}" if nxt and nxt > date.today() else "Not available right now")
+    if user:
+        digits = re.sub(r"\D", "", d["phone"] or "")
+        if digits.startswith("0"):
+            digits = "92" + digits[1:]
+        whatsapp = (f'<p><a class="btn alt" href="https://wa.me/{digits}" target="_blank" rel="noopener">'
+                    f'💬 WhatsApp {esc(d["name"].split()[0])}</a></p>') if digits else ""
+        contact = f"""<div class="notice contact"><h2>Contact {esc(d['name'])} directly</h2>
+          <p>📞 Phone: <a href="tel:{esc(d['phone'])}"><strong>{esc(d['phone'])}</strong></a>
+          (tap to call)</p>
+          <p>✉️ Email: <a href="mailto:{esc(d['email'])}"><strong>{esc(d['email'])}</strong></a></p>
+          {whatsapp}
+          <p class="muted">Please be polite, explain the hospital, blood group and timing,
+          and confirm eligibility with the hospital/blood bank.</p></div>"""
+    else:
+        contact = """<div class="notice contact"><h2>Want to contact this donor?</h2>
+          <p>Phone and email are shown to logged-in users only, to protect donor privacy.</p>
+          <p><a class="btn" href="/login">Log in to see contact details</a>
+             <a class="btn alt" href="/register">Register free</a></p></div>"""
+    body = f"""<p><a href="/donors">← All donors</a></p>
+    <section class="hero small"><span class="blood big">{esc(d['blood_group'])}</span>
+    <h1>{esc(d['name'])}</h1>
+    <p><span class="badge {'ok' if eligible else ''}">{esc(status)}</span></p>
+    <p>📍 City: <strong>{esc(d['city'])}</strong></p>
+    <p>🩸 Blood group: <strong>{esc(d['blood_group'])}</strong>
+       {f"· Last donation: {esc(d['last_donation_date'])}" if d['last_donation_date'] else ""}</p>
+    </section>{contact}"""
+    return Response(layout(d["name"], body, user, flash))
+
+
 def dashboard(user, csrf, flash):
     if user["role"] == "admin":
         body = """<h1>Admin dashboard</h1><p><a class="btn" href="/admin">Open admin panel</a></p>"""
@@ -482,7 +523,12 @@ def dashboard(user, csrf, flash):
         {status_badge(r['status'])}</div>
         <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
         <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
-        <a class="btn small" href="/requests/{r['id']}">Manage</a></article>""" for r in my_requests)
+        <a class="btn small" href="/requests/{r['id']}">Manage</a>
+        {f"""<form method="post" action="/requests/{r['id']}/status" class="inline">
+          <input type="hidden" name="csrf" value="{esc(csrf)}">
+          <input type="hidden" name="status" value="fulfilled">
+          <button class="btn small success" type="submit">✅ Mark fulfilled</button></form>"""
+         if r['status'] == 'open' else ''}</article>""" for r in my_requests)
     nxt = next_eligible_date(user["last_donation_date"])
     donor_note = (f"""Your group: <span class="blood">{esc(user['blood_group'])}</span>
         · {'Available to donate' if user['is_available'] else 'Not available to donate'}
@@ -579,7 +625,25 @@ def request_detail(user, csrf, request_id, flash):
             <p>{esc(x['city'])} · 📞 {esc(x['phone'])} · {esc(x['status'])}</p>
             <p class="muted">{esc(x['message'])}</p></article>""" for x in responses)
         donor_cards = "".join(donor_card(d, show_phone=True) for d in donors)
-        owner_html = f"""<h2>Donor offers ({len(responses)})</h2>
+        quick = ""
+        if r["status"] == "open":
+            quick = f"""<div class="notice"><h2>Got the blood?</h2>
+              <p>When the patient receives blood, mark this post fulfilled so donors know
+              it is no longer vacant.</p>
+              <form method="post" action="/requests/{r['id']}/status">
+              <input type="hidden" name="csrf" value="{esc(csrf)}">
+              <input type="hidden" name="status" value="fulfilled">
+              <button class="btn success" type="submit">✅ Mark as fulfilled — blood received</button>
+              </form></div>"""
+        elif r["status"] == "fulfilled":
+            quick = f"""<div class="notice"><h2>This request is fulfilled ✅</h2>
+              <p>Need blood again? You can reopen it.</p>
+              <form method="post" action="/requests/{r['id']}/status">
+              <input type="hidden" name="csrf" value="{esc(csrf)}">
+              <input type="hidden" name="status" value="open">
+              <button class="btn alt" type="submit">🟢 Reopen — donor needed again</button>
+              </form></div>"""
+        owner_html = f"""{quick}<h2>Donor offers ({len(responses)})</h2>
           <section class="grid">{resp or '<p class="muted">No offers yet.</p>'}</section>
           <h2>Compatible available donors</h2>
           <section class="grid">{donor_cards or '<p class="muted">None found yet — share this request.</p>'}</section>
@@ -694,6 +758,8 @@ def application(environ, start_response):
             resp = home(user, flash)
         elif method == "GET" and path == "/donors":
             resp = donors_page(user, query, flash)
+        elif method == "GET" and re.fullmatch(r"/donors/\d+", path):
+            resp = donor_detail(user, int(path.rsplit("/", 1)[1]), flash)
         elif method == "GET" and path == "/requests":
             resp = requests_page(user, query, flash)
         elif method == "GET" and path == "/register":

@@ -56,3 +56,5 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--red);box
 .statusbanner.vacant{border-left:6px solid #22c55e;background:#f0fdf4}
 .statusbanner.fulfilled{border-left:6px solid #15803d;background:#dcfce7}
 .statusbanner.cancelled{border-left:6px solid #9ca3af;background:#f3f4f6;color:#6b7280}
+.btn.success{background:#15803d;color:#fff}
+.btn.success:hover{background:#166534}
