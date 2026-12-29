@@ -13,11 +13,6 @@ CREATE TABLE IF NOT EXISTS users (
     is_available INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1)),
     last_donation_date TEXT,
     is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-    is_verified INTEGER NOT NULL DEFAULT 1 CHECK (is_verified IN (0, 1)),
-    verification_code_hash TEXT,
-    verification_expires_at TEXT,
-    reset_code_hash TEXT,
-    reset_expires_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

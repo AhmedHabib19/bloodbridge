@@ -75,19 +75,6 @@ def init_db(path=None):
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript((BASE / "schema.sql").read_text(encoding="utf-8"))
-        # Migration for databases created before account verification existed:
-        # existing users stay verified (DEFAULT 1), new registrations must verify.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
-        if "is_verified" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 1")
-        if "verification_code_hash" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN verification_code_hash TEXT")
-        if "verification_expires_at" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN verification_expires_at TEXT")
-        if "reset_code_hash" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN reset_code_hash TEXT")
-        if "reset_expires_at" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN reset_expires_at TEXT")
     admin_email = os.environ.get("BLOODBRIDGE_ADMIN_EMAIL")
     admin_password = os.environ.get("BLOODBRIDGE_ADMIN_PASSWORD")
     if admin_email and admin_password:
@@ -110,52 +97,18 @@ def verify_password(password, stored):
         return False
 
 
-def create_user(name, email, password, role, phone, city, blood_group, ignore_existing=False, verified=True):
+def create_user(name, email, password, role, phone, city, blood_group, ignore_existing=False):
     with db() as conn:
         try:
             cur = conn.execute(
-                "INSERT INTO users(name,email,password_hash,role,phone,city,blood_group,is_verified) VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO users(name,email,password_hash,role,phone,city,blood_group) VALUES(?,?,?,?,?,?,?)",
                 (name.strip(), email.strip().lower(), hash_password(password), role,
-                 phone.strip(), city.strip(), blood_group, 1 if verified else 0))
+                 phone.strip(), city.strip(), blood_group))
             return cur.lastrowid
         except sqlite3.IntegrityError:
             if ignore_existing:
                 return None
             raise
-
-
-def make_verification_code(user_id, email):
-    """Create a 6-digit verification code (valid 15 minutes).
-
-    If SMTP settings are configured via environment variables
-    (BLOODBRIDGE_SMTP_HOST / _USER / _PASSWORD / _FROM), the code is emailed.
-    Otherwise (classroom/demo mode) the code is returned so the page can show it.
-    Returns (code, emailed_bool).
-    """
-    code = f"{secrets.randbelow(900000) + 100000}"
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
-    with db() as conn:
-        conn.execute(
-            "UPDATE users SET verification_code_hash=?, verification_expires_at=? WHERE id=?",
-            (hashlib.sha256(code.encode()).hexdigest(), expires, user_id))
-    host = os.environ.get("BLOODBRIDGE_SMTP_HOST")
-    if host:
-        try:
-            import smtplib
-            from email.message import EmailMessage
-            msg = EmailMessage()
-            msg["Subject"] = "Your BloodBridge verification code"
-            msg["From"] = os.environ.get("BLOODBRIDGE_SMTP_FROM", os.environ.get("BLOODBRIDGE_SMTP_USER", ""))
-            msg["To"] = email
-            msg.set_content(f"Welcome to BloodBridge! Your verification code is {code}. It expires in 15 minutes.")
-            with smtplib.SMTP(host, int(os.environ.get("BLOODBRIDGE_SMTP_PORT", "587")), timeout=10) as smtp:
-                smtp.starttls()
-                smtp.login(os.environ["BLOODBRIDGE_SMTP_USER"], os.environ["BLOODBRIDGE_SMTP_PASSWORD"])
-                smtp.send_message(msg)
-            return code, True
-        except Exception as exc:
-            print(f"Verification email failed: {exc!r}")
-    return code, False
 
 
 def _digits(text):
@@ -183,41 +136,6 @@ def password_taken(password, exclude_id=None):
         rows = conn.execute("SELECT id, password_hash FROM users").fetchall()
     return any(r["id"] != exclude_id and verify_password(password, r["password_hash"])
                for r in rows)
-
-
-def send_code_email(email, code, purpose):
-    host = os.environ.get("BLOODBRIDGE_SMTP_HOST")
-    if not host:
-        return False
-    try:
-        import smtplib
-        from email.message import EmailMessage
-        msg = EmailMessage()
-        msg["Subject"] = "Your BloodBridge %s code" % purpose
-        msg["From"] = os.environ.get("BLOODBRIDGE_SMTP_FROM",
-                                     os.environ.get("BLOODBRIDGE_SMTP_USER", ""))
-        msg["To"] = email
-        msg.set_content("Your BloodBridge %s code is %s. It expires in 15 minutes."
-                        % (purpose, code))
-        with smtplib.SMTP(host, int(os.environ.get("BLOODBRIDGE_SMTP_PORT", "587")),
-                          timeout=10) as smtp:
-            smtp.starttls()
-            smtp.login(os.environ["BLOODBRIDGE_SMTP_USER"],
-                       os.environ["BLOODBRIDGE_SMTP_PASSWORD"])
-            smtp.send_message(msg)
-        return True
-    except Exception as exc:
-        print("Code email failed: %r" % (exc,))
-        return False
-
-
-def make_reset_code(user_id, email):
-    code = "%06d" % secrets.randbelow(1000000)
-    expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
-    with db() as conn:
-        conn.execute("UPDATE users SET reset_code_hash=?, reset_expires_at=? WHERE id=?",
-                     (hashlib.sha256(code.encode()).hexdigest(), expires, user_id))
-    return code, send_code_email(email, code, "password reset")
 
 
 DEMO_USERS = [
@@ -272,9 +190,7 @@ def seed_demo():
                 conn.execute(
                     """UPDATE users
                        SET name=?, password_hash=?, role=?, phone=?, city=?,
-                           blood_group=?, is_active=1, is_verified=1,
-                           verification_code_hash=NULL, verification_expires_at=NULL,
-                           reset_code_hash=NULL, reset_expires_at=NULL
+                           blood_group=?, is_active=1
                        WHERE id=?""",
                     (name, hash_password(pw), role, phone, city, group, existing["id"]))
                 ids[email] = existing["id"]
@@ -283,8 +199,8 @@ def seed_demo():
             else:
                 cur = conn.execute(
                     """INSERT INTO users(name,email,password_hash,role,phone,city,
-                           blood_group,is_verified)
-                       VALUES(?,?,?,?,?,?,?,1)""",
+                           blood_group)
+                       VALUES(?,?,?,?,?,?,?)""",
                     (name, email, hash_password(pw), role, phone, city, group))
                 ids[email] = cur.lastrowid
 
@@ -513,7 +429,7 @@ def home(user, flash):
       <div><strong>{stats['open']}</strong><span>open requests</span></div>
       <div><strong>{stats['fulfilled']}</strong><span>fulfilled requests</span></div></section>
     <h2>How it works</h2><section class="grid3">
-      <article class="card"><span class="step-num">📝</span><h3>1. Register &amp; verify</h3><p>Choose donor or recipient and add your city
+      <article class="card"><span class="step-num">📝</span><h3>1. Register</h3><p>Choose donor or recipient and add your city
       (donors also add blood group and availability).</p></article>
       <article class="card"><span class="step-num">🔗</span><h3>2. Match</h3><p>Recipients post a request; BloodBridge shows
       compatible donors (e.g. O− can give to everyone) and donors see requests they can fill.</p></article>
@@ -602,7 +518,7 @@ def auth_page(kind, user, flash, query=None, error=""):
           <label>Phone <input name="phone" required maxlength="30" placeholder="03xx-xxxxxxx"></label>
           <label>City <input name="city" required maxlength="80"></label>
           <label>Your blood group (needed to donate; optional if you only need blood) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
-          <p class="muted">Email, phone and password must each be unique — if one is already taken, we will tell you. One account can do both: donate blood and post a blood request. After registering you will verify your account with a 6-digit code.</p>
+          <p class="muted">Email, phone and password must each be unique — if one is already taken, we will tell you. One account can do both: donate blood and post a blood request. Your account is ready immediately after registration.</p>
           <button class="btn" type="submit">Register</button>
           <p class="muted">Already registered? <a href="/login">Log in</a></p></form>"""
         return Response(layout("Register", body, user, flash))
@@ -612,26 +528,9 @@ def auth_page(kind, user, flash, query=None, error=""):
       <label>Password <input name="password" type="password" required></label>
       <button class="btn" type="submit">Log in</button>
       <p class="muted">New here? <a href="/register">Create an account</a> ·
-      Registered but not verified? <a href="/verify">Verify your account</a> · <a href="/forgot">Forgot password?</a></p></form>"""
+      <a href="/forgot">Forgot password?</a></p></form>"""
     return Response(layout("Log in", body, user, flash))
 
-
-
-def verify_page(email="", flash="", error="", demo_code=""):
-    demo = (f'<div class="notice"><strong>Demo mode:</strong> email sending is not configured '
-            f'on this server, so your verification code is <strong class="code">{esc(demo_code)}</strong>. '
-            f'In production this code is sent to your email.</div>') if demo_code else ""
-    body = f"""<h1>Verify your account</h1>
-    <p class="muted">Enter the 6-digit verification code for your account. It expires in 15 minutes.</p>
-    {f'<div class="error">{esc(error)}</div>' if error else ''}{demo}
-    <form class="form" method="post" action="/verify">
-      <label>Email <input name="email" type="email" required value="{esc(email)}"></label>
-      <label>6-digit code <input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" required placeholder="123456"></label>
-      <button class="btn" type="submit">Verify account</button></form>
-    <form class="form" method="post" action="/verify/resend" style="margin-top:1rem">
-      <label>Email for a new code <input name="email" type="email" required value="{esc(email)}"></label>
-      <button class="btn alt" type="submit">Resend code</button></form>"""
-    return Response(layout("Verify account", body, None, flash))
 
 
 def donor_detail(user, donor_id, flash):
@@ -674,25 +573,15 @@ def donor_detail(user, donor_id, flash):
     return Response(layout(d["name"], body, user, flash))
 
 
-def forgot_page(email="", flash="", error="", demo_code=""):
-    demo = ""
-    if demo_code:
-        demo = ('<div class="notice"><strong>Demo mode:</strong> email sending is not configured '
-                'on this server, so your password reset code is '
-                '<strong class="code">%s</strong>. In production this code is sent to your '
-                'email.</div>' % esc(demo_code))
+def forgot_page(email="", flash="", error=""):
     err = '<div class="error">%s</div>' % esc(error) if error else ""
     body = f"""<h1>Forgot your password?</h1>
-    <p class="muted">Enter your account email. We will create a 6-digit reset code
-    (valid for 15 minutes), then set a new unique password below.</p>{err}{demo}
-    <form class="form" method="post" action="/forgot">
-      <label>Account email <input name="email" type="email" required value="{esc(email)}"></label>
-      <button class="btn" type="submit">Send reset code</button></form>
-    <h2>Reset password</h2>
+    <p class="muted">Enter your account email and the phone number you used when
+    registering, then choose a new unique password.</p>{err}
     <form class="form" method="post" action="/reset-password">
       <label>Account email <input name="email" type="email" required value="{esc(email)}"></label>
-      <label>6-digit reset code <input name="code" inputmode="numeric" pattern="[0-9]{{6}}"
-        maxlength="6" required placeholder="123456"></label>
+      <label>Registered phone number <input name="phone" required maxlength="30"
+        placeholder="03xx-xxxxxxx"></label>
       <label>New password (8+ characters, must be unique)
         <input name="password" type="password" required minlength="8"></label>
       <label>Confirm new password
@@ -1045,60 +934,18 @@ def application(environ, start_response):
             resp = auth_page("register", user, flash, query)
         elif method == "GET" and path == "/login":
             resp = auth_page("login", user, flash, query)
-        elif method == "GET" and path == "/verify":
-            resp = verify_page(first(query, "email"), flash)
-        elif method == "POST" and path in ("/verify", "/verify/resend"):
-            email = first(form, "email").lower()
-            with db() as conn:
-                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-            if not row:
-                resp = verify_page(email, error="No account found for that email. Register first.")
-            elif row["is_verified"]:
-                resp = redirect("/login?msg=" + quote("Your account is already verified. Please log in."))
-            elif path == "/verify/resend":
-                code, emailed = make_verification_code(row["id"], email)
-                resp = verify_page(email, flash="A new verification code was created.",
-                                   demo_code="" if emailed else code)
-            else:
-                code = first(form, "code").strip()
-                ok = bool(row["verification_code_hash"]) and hmac.compare_digest(
-                    hashlib.sha256(code.encode()).hexdigest(), row["verification_code_hash"])
-                expired = True
-                if row["verification_expires_at"]:
-                    try:
-                        expired = datetime.fromisoformat(row["verification_expires_at"]) < datetime.now(timezone.utc)
-                    except ValueError:
-                        expired = True
-                if ok and not expired:
-                    with db() as conn:
-                        conn.execute("""UPDATE users SET is_verified=1, verification_code_hash=NULL,
-                                        verification_expires_at=NULL WHERE id=?""", (row["id"],))
-                    resp = redirect("/dashboard?msg=" + quote("Account verified. Welcome to BloodBridge!"),
-                                    [("Set-Cookie", make_session(row["id"]))])
-                elif ok and expired:
-                    resp = verify_page(email, error="That code has expired. Use Resend code below.")
-                else:
-                    resp = verify_page(email, error="Incorrect code. Check it and try again.")
         elif method == "GET" and path == "/forgot":
             resp = forgot_page(first(query, "email"), flash)
-        elif method == "POST" and path == "/forgot":
+        elif method == "POST" and path in ("/forgot", "/reset-password"):
             email = first(form, "email").strip().lower()
-            with db() as conn:
-                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-            if not row:
-                resp = forgot_page(email, error="No account found for that email. Check the email or register first.")
-            else:
-                code, emailed = make_reset_code(row["id"], email)
-                resp = forgot_page(email, flash="Reset code created. Enter it below with your new password.",
-                                   demo_code="" if emailed else code)
-        elif method == "POST" and path == "/reset-password":
-            email = first(form, "email").strip().lower()
-            code = first(form, "code").strip()
+            phone = first(form, "phone")
             new_password = first(form, "password")
             with db() as conn:
                 row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
             if not row:
-                resp = forgot_page(email, error="No account found for that email.")
+                resp = forgot_page(email, error="No account found for that email. Check the email or register first.")
+            elif _digits(phone) != _digits(row["phone"]):
+                resp = forgot_page(email, error="That phone number does not match this account.")
             elif len(new_password) < 8:
                 resp = forgot_page(email, error="Password must be at least 8 characters.")
             elif new_password != first(form, "confirm_password"):
@@ -1106,27 +953,12 @@ def application(environ, start_response):
             elif password_taken(new_password, exclude_id=row["id"]):
                 resp = forgot_page(email, error="This password is already taken. Choose a different, unique password.")
             else:
-                ok = bool(row["reset_code_hash"]) and hmac.compare_digest(
-                    hashlib.sha256(code.encode()).hexdigest(), row["reset_code_hash"])
-                expired = True
-                if row["reset_expires_at"]:
-                    try:
-                        expired = datetime.fromisoformat(row["reset_expires_at"]) < datetime.now(timezone.utc)
-                    except ValueError:
-                        expired = True
-                if ok and expired:
-                    resp = forgot_page(email, error="That reset code has expired. Request a new code above.")
-                elif not ok:
-                    resp = forgot_page(email, error="Incorrect reset code. Check it and try again.")
-                else:
-                    with db() as conn:
-                        conn.execute(
-                            """UPDATE users SET password_hash=?, is_verified=1,
-                               reset_code_hash=NULL, reset_expires_at=NULL WHERE id=?""",
-                            (hash_password(new_password), row["id"]))
-                        conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
-                    resp = redirect("/login?msg=" + quote(
-                        "Password changed successfully. Log in with your new password."))
+                with db() as conn:
+                    conn.execute("UPDATE users SET password_hash=? WHERE id=?",
+                                 (hash_password(new_password), row["id"]))
+                    conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
+                resp = redirect("/login?msg=" + quote(
+                    "Password changed successfully. Log in with your new password."))
         elif method == "POST" and path == "/register":
             role = first(form, "role")
             group = first(form, "blood_group") or None
@@ -1158,24 +990,17 @@ def application(environ, start_response):
             else:
                 try:
                     uid = create_user(first(form, "name"), email, password, role,
-                                      first(form, "phone"), first(form, "city"),
-                                      group if role == "donor" else group, verified=False)
-                    code, emailed = make_verification_code(uid, email)
-                    resp = verify_page(email, flash="Account created. Verify it to finish registration.",
-                                       demo_code="" if emailed else code)
+                                      first(form, "phone"), first(form, "city"), group)
+                    resp = redirect("/dashboard?msg=" + quote(
+                        "Account created. Welcome to BloodBridge!"),
+                        [("Set-Cookie", make_session(uid))])
                 except sqlite3.IntegrityError:
                     resp = auth_page("register", user, "", error="This email already has an account. Log in instead, or use Forgot password.")
         elif method == "POST" and path == "/login":
             with db() as conn:
                 row = conn.execute("SELECT * FROM users WHERE email=?",
                                    (first(form, "email").lower(),)).fetchone()
-            if row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]) \
-                    and not row["is_verified"]:
-                code, emailed = make_verification_code(row["id"], row["email"])
-                resp = verify_page(row["email"],
-                                   flash="Your account is not verified yet. Enter the verification code to continue.",
-                                   demo_code="" if emailed else code)
-            elif row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]):
+            if row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]):
                 resp = redirect("/dashboard", [("Set-Cookie", make_session(row["id"]))])
             else:
                 resp = auth_page("login", user, "", error="Invalid email/password, or the account is blocked.")
