@@ -236,7 +236,7 @@ def layout(title, body, user=None, flash=""):
            '<a href="/requests">Blood requests</a>']
     if user:
         nav.append('<a href="/dashboard">Dashboard</a>')
-        if user["role"] == "recipient":
+        if user["role"] in ("donor", "recipient"):
             nav.append('<a href="/requests/new" class="btn small">Request blood</a>')
         if user["role"] == "admin":
             nav.append('<a href="/admin">Admin</a>')
@@ -306,9 +306,9 @@ def donor_card(d, show_phone=False):
 def home(user, flash):
     with db() as conn:
         stats = {
-            "donors": conn.execute("SELECT COUNT(*) c FROM users WHERE role='donor' AND is_active=1").fetchone()["c"],
+            "donors": conn.execute("SELECT COUNT(*) c FROM users WHERE role!='admin' AND blood_group IS NOT NULL AND is_active=1").fetchone()["c"],
             "available": conn.execute(
-                "SELECT COUNT(*) c FROM users WHERE role='donor' AND is_active=1 AND is_available=1").fetchone()["c"],
+                "SELECT COUNT(*) c FROM users WHERE role!='admin' AND blood_group IS NOT NULL AND is_active=1 AND is_available=1").fetchone()["c"],
             "open": conn.execute("SELECT COUNT(*) c FROM blood_requests WHERE status='open'").fetchone()["c"],
             "fulfilled": conn.execute(
                 "SELECT COUNT(*) c FROM blood_requests WHERE status='fulfilled'").fetchone()["c"],
@@ -345,7 +345,7 @@ def donors_page(user, query, flash):
     group = first(query, "blood_group")
     compatible_for = first(query, "compatible_for")
     city = first(query, "city")
-    sql = "SELECT * FROM users WHERE role='donor' AND is_active=1"
+    sql = "SELECT * FROM users WHERE role!='admin' AND blood_group IS NOT NULL AND is_active=1"
     params = []
     if compatible_for in BLOOD_GROUPS:
         groups = compatible_donor_groups(compatible_for)
@@ -412,15 +412,15 @@ def auth_page(kind, user, flash, query=None, error=""):
         body = f"""<h1>Create your account</h1>{f'<div class="error">{esc(error)}</div>' if error else ''}
         <form class="form" method="post" action="/register">
           <label>I am a <select name="role">{options(['donor','recipient'], role,
-            {'donor':'Donor — I can give blood','recipient':'Recipient — I need blood'})}</select></label>
+            {'donor':'Donor — I mainly give blood','recipient':'Recipient — I mainly need blood'})}</select></label>
           <label>Full name <input name="name" required maxlength="120"></label>
           <label>Email <input name="email" type="email" required></label>
           <label>Password (8+ characters) <input name="password" type="password" required minlength="8"></label>
           <label>Confirm password <input name="confirm_password" type="password" required minlength="8"></label>
           <label>Phone <input name="phone" required maxlength="30" placeholder="03xx-xxxxxxx"></label>
           <label>City <input name="city" required maxlength="80"></label>
-          <label>Blood group (donors) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
-          <p class="muted">After registering you will verify your account with a 6-digit code.</p>
+          <label>Your blood group (needed to donate; optional if you only need blood) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
+          <p class="muted">One account can do both: donate blood and post a blood request. After registering you will verify your account with a 6-digit code.</p>
           <button class="btn" type="submit">Register</button>
           <p class="muted">Already registered? <a href="/login">Log in</a></p></form>"""
         return Response(layout("Register", body, user, flash))
@@ -453,50 +453,52 @@ def verify_page(email="", flash="", error="", demo_code=""):
 
 
 def dashboard(user, csrf, flash):
+    if user["role"] == "admin":
+        body = """<h1>Admin dashboard</h1><p><a class="btn" href="/admin">Open admin panel</a></p>"""
+        return Response(layout("Dashboard", body, user, flash))
     with db() as conn:
-        if user["role"] == "donor":
-            groups = [g for g in BLOOD_GROUPS if can_donate(user["blood_group"], g)] \
-                if user["blood_group"] else []
-            matching = conn.execute(
-                f"""SELECT r.*, u.name AS recipient_name FROM blood_requests r
-                    JOIN users u ON u.id=r.recipient_id WHERE r.status='open'
-                    AND r.blood_group IN ({','.join('?' * len(groups)) or "''"})
-                    ORDER BY CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
-                    r.needed_by LIMIT 12""", groups).fetchall() if groups else []
-            mine = conn.execute(
-                """SELECT r.*, u.name AS recipient_name, d.status AS response_status FROM donor_responses d
-                   JOIN blood_requests r ON r.id=d.request_id
-                   JOIN users u ON u.id=r.recipient_id WHERE d.donor_id=?
-                   ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
-            nxt = next_eligible_date(user["last_donation_date"])
-            body = f"""<h1>Donor dashboard</h1>
-            <p>Your group: <span class="blood">{esc(user['blood_group'] or '—')}</span>
-               · {esc(user['city'])} · {'Available' if user['is_available'] else 'Not available'}
-               {f'· Next eligible {nxt.isoformat()}' if nxt else ''}</p>
-            <p><a class="btn small" href="/profile">Update availability / profile</a></p>
-            <h2>Requests you can help with</h2>
-            <section class="grid">{''.join(request_card(r, user) for r in matching) or '<p class="muted">No matching open requests right now.</p>'}</section>
-            <h2>Your responses</h2><section class="grid">
-            {''.join(request_card(r, user) for r in mine) or '<p class="muted">You have not responded to a request yet.</p>'}</section>"""
-        elif user["role"] == "recipient":
-            mine = conn.execute(
-                """SELECT r.*, (SELECT COUNT(*) FROM donor_responses d
-                   WHERE d.request_id=r.id AND d.status='offered') AS offers
-                   FROM blood_requests r WHERE recipient_id=? ORDER BY created_at DESC""",
-                (user["id"],)).fetchall()
-            rows = "".join(
-                f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
-                <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
-                {status_badge(r['status'])}</div>
-                <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
-                <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
-                <a class="btn small" href="/requests/{r['id']}">Manage</a></article>""" for r in mine)
-            body = f"""<h1>Recipient dashboard</h1>
-            <p><a class="btn" href="/requests/new">+ Post a blood request</a>
-               <a class="btn alt" href="/donors">Search donors</a></p>
-            <h2>Your requests</h2><section class="grid">{rows or '<p class="muted">No requests yet.</p>'}</section>"""
-        else:
-            body = """<h1>Admin dashboard</h1><p><a class="btn" href="/admin">Open admin panel</a></p>"""
+        my_requests = conn.execute(
+            """SELECT r.*, (SELECT COUNT(*) FROM donor_responses d
+               WHERE d.request_id=r.id AND d.status='offered') AS offers
+               FROM blood_requests r WHERE recipient_id=? ORDER BY created_at DESC""",
+            (user["id"],)).fetchall()
+        groups = [g for g in BLOOD_GROUPS if can_donate(user["blood_group"], g)] \
+            if user["blood_group"] else []
+        matching = conn.execute(
+            f"""SELECT r.*, u.name AS recipient_name FROM blood_requests r
+                JOIN users u ON u.id=r.recipient_id WHERE r.status='open'
+                AND r.recipient_id != ?
+                AND r.blood_group IN ({','.join('?' * len(groups)) or "''"})
+                ORDER BY CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                r.needed_by LIMIT 12""", (user["id"], *groups)).fetchall() if groups else []
+        my_offers = conn.execute(
+            """SELECT r.*, u.name AS recipient_name, d.status AS response_status FROM donor_responses d
+               JOIN blood_requests r ON r.id=d.request_id
+               JOIN users u ON u.id=r.recipient_id WHERE d.donor_id=?
+               ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
+    req_rows = "".join(
+        f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
+        <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
+        {status_badge(r['status'])}</div>
+        <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
+        <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
+        <a class="btn small" href="/requests/{r['id']}">Manage</a></article>""" for r in my_requests)
+    nxt = next_eligible_date(user["last_donation_date"])
+    donor_note = (f"""Your group: <span class="blood">{esc(user['blood_group'])}</span>
+        · {'Available to donate' if user['is_available'] else 'Not available to donate'}
+        {f'· Next eligible {nxt.isoformat()}' if nxt else ''}""" if user["blood_group"] else
+        """You have not set your blood group yet. Add it in your profile if you also want to donate.""")
+    body = f"""<h1>My dashboard</h1>
+    <p>{donor_note} · {esc(user['city'])}</p>
+    <p><a class="btn" href="/requests/new">+ Post a blood request</a>
+       <a class="btn alt" href="/donors">Search donors</a>
+       <a class="btn alt" href="/profile">Update profile / availability</a></p>
+    <h2>My blood requests</h2>
+    <section class="grid">{req_rows or '<p class="muted">No requests yet. Need blood for yourself or family? Post a request above — you do not need a second account.</p>'}</section>
+    <h2>Requests you can help with</h2>
+    <section class="grid">{''.join(request_card(r, user) for r in matching) or '<p class="muted">No matching open requests right now.</p>'}</section>
+    <h2>Your donation offers</h2>
+    <section class="grid">{''.join(request_card(r, user) for r in my_offers) or '<p class="muted">You have not offered to donate yet.</p>'}</section>"""
     return Response(layout("Dashboard", body, user, flash))
 
 
@@ -533,14 +535,14 @@ def request_detail(user, csrf, request_id, flash):
             (request_id,)).fetchall()
         groups = compatible_donor_groups(r["blood_group"])
         donors = conn.execute(
-            f"""SELECT * FROM users WHERE role='donor' AND is_active=1 AND is_available=1
+            f"""SELECT * FROM users WHERE role!='admin' AND is_active=1 AND is_available=1 AND id!={r['recipient_id']}
                 AND blood_group IN ({','.join('?' * len(groups))})
                 ORDER BY city=? DESC, blood_group=? DESC, name LIMIT 12""",
             (*groups, r["city"], r["blood_group"])).fetchall()
     is_owner = user and (user["id"] == r["recipient_id"] or user["role"] == "admin")
     my_response = next((x for x in responses if user and x["donor_id"] == user["id"]), None)
     actions = ""
-    if user and user["role"] == "donor" and r["status"] == "open":
+    if user and user["role"] != "admin" and not is_owner and r["status"] == "open":
         if my_response and my_response["status"] == "offered":
             actions = f"""<div class="notice">You offered to donate. Contact: <strong>{esc(r['contact_phone'])}</strong>
               <form method="post" action="/requests/{r['id']}/withdraw">
@@ -564,14 +566,10 @@ def request_detail(user, csrf, request_id, flash):
               <button class="btn" type="submit">🩸 I can donate</button></form>"""
     elif not user:
         actions = """<div class="notice contact"><h2>Want to help?</h2>
-          <p>Log in with a <strong>donor account</strong> to see the contact number and offer to donate.
+          <p>Log in to see the contact number and offer to donate.
           Phone numbers are hidden from the public for privacy.</p>
-          <p><a class="btn" href="/login">Log in as a donor</a>
+          <p><a class="btn" href="/login">Log in</a>
              <a class="btn alt" href="/register?role=donor">Register as a donor</a></p></div>"""
-    if user and user["role"] == "recipient" and not is_owner:
-        actions = """<div class="notice contact"><h2>Want to help?</h2>
-          <p>You are logged in as a recipient. To contact this patient and offer blood,
-          log out and log in with a <strong>donor account</strong>.</p></div>"""
     if r["status"] != "open" and not is_owner:
         actions = f'<div class="notice"><p>This request is <strong>{esc(r["status"])}</strong> and no longer needs donors. Thank you for checking.</p></div>'
     owner_html = ""
@@ -686,7 +684,7 @@ def application(environ, start_response):
                 if path == "/api/donors":
                     rows = conn.execute(
                         """SELECT name,city,blood_group,is_available,last_donation_date FROM users
-                           WHERE role='donor' AND is_active=1 ORDER BY city,name LIMIT 200""").fetchall()
+                           WHERE role!='admin' AND blood_group IS NOT NULL AND is_active=1 ORDER BY city,name LIMIT 200""").fetchall()
                 else:
                     rows = conn.execute(
                         """SELECT id,blood_group,units_needed,hospital,city,urgency,needed_by,status
@@ -798,8 +796,8 @@ def application(environ, start_response):
                 resp = redirect("/login")
             else:
                 group = first(form, "blood_group") or None
-                if user["role"] == "donor" and group not in BLOOD_GROUPS:
-                    resp = redirect("/profile?msg=" + quote("Donors need a blood group."))
+                if group is not None and group not in BLOOD_GROUPS:
+                    resp = redirect("/profile?msg=" + quote("Choose a valid blood group."))
                 else:
                     with db() as conn:
                         conn.execute(
@@ -811,13 +809,13 @@ def application(environ, start_response):
                     resp = redirect("/dashboard?msg=" + quote("Profile saved."))
         elif method == "GET" and path == "/requests/new":
             if not user:
-                resp = redirect("/login?msg=" + quote("Log in as a recipient to request blood."))
-            elif user["role"] != "recipient":
-                resp = redirect("/dashboard?msg=" + quote("Only recipient accounts post blood requests."))
+                resp = redirect("/login?msg=" + quote("Log in to request blood."))
+            elif user["role"] == "admin":
+                resp = redirect("/dashboard?msg=" + quote("Admin accounts do not post blood requests."))
             else:
                 resp = new_request_page(user, csrf, flash)
         elif method == "POST" and path == "/requests/new":
-            if not user or user["role"] != "recipient" or not check_csrf():
+            if not user or user["role"] == "admin" or not check_csrf():
                 resp = redirect("/login")
             else:
                 try:
@@ -852,15 +850,20 @@ def application(environ, start_response):
             action = path.rsplit("/", 1)[1]
             if not user or not check_csrf():
                 resp = redirect("/login")
-            elif action == "respond" and user["role"] == "donor":
+            elif action == "respond" and user["role"] != "admin":
                 with db() as conn:
+                    owner = conn.execute("SELECT recipient_id FROM blood_requests WHERE id=?",
+                                         (request_id,)).fetchone()
+                    if owner and owner["recipient_id"] == user["id"]:
+                        resp = redirect(f"/requests/{request_id}?msg=" + quote("This is your own request."))
+                        return resp
                     conn.execute(
                         """INSERT INTO donor_responses(request_id,donor_id,message) VALUES(?,?,?)
                            ON CONFLICT(request_id,donor_id) DO UPDATE SET
                            message=excluded.message,status='offered'""",
                         (request_id, user["id"], first(form, "message")))
                 resp = redirect(f"/requests/{request_id}?msg=" + quote("Thank you! The recipient can now see your offer and phone number."))
-            elif action == "withdraw" and user["role"] == "donor":
+            elif action == "withdraw" and user["role"] != "admin":
                 with db() as conn:
                     conn.execute("UPDATE donor_responses SET status='withdrawn' WHERE request_id=? AND donor_id=?",
                                  (request_id, user["id"]))
