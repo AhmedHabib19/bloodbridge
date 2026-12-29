@@ -248,11 +248,20 @@ def layout(title, body, user=None, flash=""):
     flash_html = f'<div class="flash">{esc(flash)}</div>' if flash else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="BloodBridge connects blood donors with people who need blood.">
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
 <title>{esc(title)} · BloodBridge</title><link rel="stylesheet" href="/static/style.css"></head>
-<body><header><a class="logo" href="/">🩸 BloodBridge</a><nav>{''.join(nav)}</nav></header>
+<body><header><a class="logo" href="/"><img src="/static/logo.svg" alt="BloodBridge logo"><span><span class="word">Blood<b>Bridge</b></span><span class="tag">Donate · Connect · Save lives</span></span></a><nav>{''.join(nav)}</nav></header>
 <main>{flash_html}{body}</main>
-<footer>BloodBridge connects donors and recipients. Always confirm blood group, screening and
-eligibility with the hospital/blood bank — this site does not replace medical checks.</footer>
+<footer><div class="footer-inner">
+<div><h3>🩸 BloodBridge</h3><p>Connecting blood donors with people who need blood —
+one account can donate and request. Every drop builds a bridge to life.</p></div>
+<div><h3>Quick links</h3><p><a href="/donors">Find donors</a><br>
+<a href="/requests">Blood requests</a><br><a href="/register">Register</a><br>
+<a href="/login">Log in</a></p></div>
+<div><h3>Stay safe</h3><p>Always confirm blood group, screening and eligibility with the
+hospital/blood bank — this site does not replace medical checks.</p></div></div>
+<div class="footer-note">BloodBridge · Donate · Connect · Save lives</div></footer>
 </body></html>"""
 
 
@@ -321,22 +330,42 @@ def home(user, flash):
                         r.needed_by LIMIT 6""").fetchall()
     cards = "".join(request_card(r, user) for r in urgent) or \
         '<p class="muted">No open requests yet. Register as a recipient to post the first one.</p>'
-    body = f"""<section class="hero"><h1>One donation can bridge the gap.</h1>
+    hero_art = """<div class="hero-art" aria-hidden="true"><svg viewBox="0 0 220 220">
+      <circle cx="110" cy="110" r="96" fill="rgba(255,255,255,.12)"/>
+      <circle cx="110" cy="110" r="74" fill="rgba(255,255,255,.14)"/>
+      <path d="M110 34c0 0-46 52-46 82a46 46 0 0 0 92 0c0-30-46-82-46-82z" fill="#ffffff"/>
+      <polyline points="78,122 96,122 104,104 116,138 124,122 144,122" fill="none"
+        stroke="#c8102e" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M34 182 Q110 152 186 182" fill="none" stroke="#2dd4bf" stroke-width="7"
+        stroke-linecap="round"/>
+      <path d="M62 172v14M110 164v16M158 172v14" stroke="#2dd4bf" stroke-width="5"
+        stroke-linecap="round"/>
+      <circle cx="40" cy="62" r="17" fill="#0e7c66"/><text x="40" y="68" text-anchor="middle"
+        font-size="14" font-weight="800" fill="#fff">O-</text>
+      <circle cx="184" cy="52" r="17" fill="#ffffff"/><text x="184" y="58" text-anchor="middle"
+        font-size="14" font-weight="800" fill="#c8102e">B+</text>
+      <circle cx="190" cy="128" r="15" fill="#f59e0b"/><text x="190" y="134" text-anchor="middle"
+        font-size="13" font-weight="800" fill="#fff">A+</text>
+      </svg></div>"""
+    body = f"""<section class="hero"><div>
+    <span class="eyebrow">Donate · Connect · Save lives</span>
+    <h1>One donation can bridge the gap.</h1>
     <p>BloodBridge connects <strong>donors</strong> with <strong>people who need blood</strong> —
     search by blood group and city, post an urgent request, and get matched with compatible donors.</p>
-    <p><a class="btn" href="/register?role=donor">Register as a donor</a>
-       <a class="btn alt" href="/register?role=recipient">I need blood</a></p></section>
+    <p><a class="btn" href="/register?role=donor">🩸 Register as a donor</a>
+       <a class="btn alt" href="/register?role=recipient">I need blood</a></p></div>
+    {hero_art}</section>
     <section class="stats">
       <div><strong>{stats['donors']}</strong><span>registered donors</span></div>
       <div><strong>{stats['available']}</strong><span>available donors</span></div>
       <div><strong>{stats['open']}</strong><span>open requests</span></div>
       <div><strong>{stats['fulfilled']}</strong><span>fulfilled requests</span></div></section>
     <h2>How it works</h2><section class="grid3">
-      <article class="card"><h3>1. Register</h3><p>Choose donor or recipient and add your city
+      <article class="card"><span class="step-num">📝</span><h3>1. Register &amp; verify</h3><p>Choose donor or recipient and add your city
       (donors also add blood group and availability).</p></article>
-      <article class="card"><h3>2. Match</h3><p>Recipients post a request; BloodBridge shows
+      <article class="card"><span class="step-num">🔗</span><h3>2. Match</h3><p>Recipients post a request; BloodBridge shows
       compatible donors (e.g. O− can give to everyone) and donors see requests they can fill.</p></article>
-      <article class="card"><h3>3. Connect safely</h3><p>Contact details are shared only after a
+      <article class="card"><span class="step-num">❤️</span><h3>3. Connect &amp; save a life</h3><p>Contact details are shared only after a
       donor responds, and the hospital confirms screening and eligibility.</p></article></section>
     <h2>Most urgent open requests</h2><section class="grid">{cards}</section>"""
     return Response(layout("Home", body, user, flash))
@@ -743,9 +772,10 @@ def application(environ, start_response):
         return user and hmac.compare_digest(first(form, "csrf"), csrf or "")
 
     try:
-        if path == "/static/style.css":
-            css = (BASE / "static" / "style.css").read_bytes()
-            resp = Response(css, content_type="text/css; charset=utf-8")
+        if path in ("/static/style.css", "/static/logo.svg"):
+            asset = BASE / "static" / path.rsplit("/", 1)[1]
+            ctype = "text/css; charset=utf-8" if path.endswith(".css") else "image/svg+xml"
+            resp = Response(asset.read_bytes(), content_type=ctype)
         elif path == "/health":
             resp = Response(json.dumps({"status": "ok", "app": "BloodBridge"}),
                             content_type="application/json")
