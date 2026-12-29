@@ -84,6 +84,10 @@ def init_db(path=None):
             conn.execute("ALTER TABLE users ADD COLUMN verification_code_hash TEXT")
         if "verification_expires_at" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN verification_expires_at TEXT")
+        if "reset_code_hash" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN reset_code_hash TEXT")
+        if "reset_expires_at" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN reset_expires_at TEXT")
     admin_email = os.environ.get("BLOODBRIDGE_ADMIN_EMAIL")
     admin_password = os.environ.get("BLOODBRIDGE_ADMIN_PASSWORD")
     if admin_email and admin_password:
@@ -154,42 +158,190 @@ def make_verification_code(user_id, email):
     return code, False
 
 
-def seed_demo():
-    """Demo accounts + sample data so the site can be presented immediately."""
-    init_db()
-    demo = [
-        ("Ayesha Khan (demo donor)", "donor@bloodbridge.local", "demo1234", "donor",
-         "0300-1111111", "Karachi", "O-"),
-        ("Bilal Ahmed (demo donor)", "donor2@bloodbridge.local", "demo1234", "donor",
-         "0300-2222222", "Lahore", "A+"),
-        ("Fatima Noor (demo recipient)", "recipient@bloodbridge.local", "demo1234", "recipient",
-         "0300-3333333", "Karachi", None),
-        ("BloodBridge Admin (demo)", "admin@bloodbridge.local", "admin1234", "admin",
-         "", "Karachi", None),
-    ]
-    ids = {}
-    for name, email, pw, role, phone, city, group in demo:
-        uid = create_user(name, email, pw, role, phone, city, group, ignore_existing=True)
-        if uid is None:
-            with db() as conn:
-                uid = conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
-        ids[email] = uid
+def _digits(text):
+    return re.sub(r"\D", "", text or "")
+
+
+def email_taken(email, exclude_id=None):
     with db() as conn:
+        row = conn.execute("SELECT id FROM users WHERE email=?", (email.strip().lower(),)).fetchone()
+    return bool(row and row["id"] != exclude_id)
+
+
+def phone_taken(phone, exclude_id=None):
+    digits = _digits(phone)
+    if len(digits) < 10:
+        return False
+    with db() as conn:
+        rows = conn.execute("SELECT id, phone FROM users").fetchall()
+    return any(r["id"] != exclude_id and _digits(r["phone"]) == digits for r in rows)
+
+
+def password_taken(password, exclude_id=None):
+    """Every account must use a unique password (project requirement)."""
+    with db() as conn:
+        rows = conn.execute("SELECT id, password_hash FROM users").fetchall()
+    return any(r["id"] != exclude_id and verify_password(password, r["password_hash"])
+               for r in rows)
+
+
+def send_code_email(email, code, purpose):
+    host = os.environ.get("BLOODBRIDGE_SMTP_HOST")
+    if not host:
+        return False
+    try:
+        import smtplib
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg["Subject"] = "Your BloodBridge %s code" % purpose
+        msg["From"] = os.environ.get("BLOODBRIDGE_SMTP_FROM",
+                                     os.environ.get("BLOODBRIDGE_SMTP_USER", ""))
+        msg["To"] = email
+        msg.set_content("Your BloodBridge %s code is %s. It expires in 15 minutes."
+                        % (purpose, code))
+        with smtplib.SMTP(host, int(os.environ.get("BLOODBRIDGE_SMTP_PORT", "587")),
+                          timeout=10) as smtp:
+            smtp.starttls()
+            smtp.login(os.environ["BLOODBRIDGE_SMTP_USER"],
+                       os.environ["BLOODBRIDGE_SMTP_PASSWORD"])
+            smtp.send_message(msg)
+        return True
+    except Exception as exc:
+        print("Code email failed: %r" % (exc,))
+        return False
+
+
+def make_reset_code(user_id, email):
+    code = "%06d" % secrets.randbelow(1000000)
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+    with db() as conn:
+        conn.execute("UPDATE users SET reset_code_hash=?, reset_expires_at=? WHERE id=?",
+                     (hashlib.sha256(code.encode()).hexdigest(), expires, user_id))
+    return code, send_code_email(email, code, "password reset")
+
+
+DEMO_USERS = [
+    # name, email, unique password, role, phone, city, blood group
+    ("Ahmed Habib", "ahmed.requester@bloodbridge.local", "AhmedReq@2026", "recipient",
+     "0300-1234567", "Karachi", "B+"),
+    ("Ayesha Khan", "donor@bloodbridge.local", "Ayesha@2026", "donor",
+     "0300-1111111", "Karachi", "O-"),
+    ("Bilal Ahmed", "donor2@bloodbridge.local", "Bilal@2026", "donor",
+     "0300-2222222", "Lahore", "A+"),
+    ("Fatima Noor", "recipient@bloodbridge.local", "Fatima@2026", "recipient",
+     "0300-3333333", "Karachi", None),
+    ("BloodBridge Admin", "admin@bloodbridge.local", "Admin@2026", "admin",
+     "", "Karachi", None),
+    ("Ali Raza", "ali.raza@gmail.com", "AliRaza@2026", "donor",
+     "0301-2345678", "Karachi", "B+"),
+    ("Sara Khan", "sara.khan@gmail.com", "SaraKhan@2026", "donor",
+     "0321-8765432", "Lahore", "O+"),
+    ("Usman Tariq", "usman.tariq@gmail.com", "Usman@2026", "donor",
+     "0333-1122334", "Islamabad", "A-"),
+    ("Maryam Aslam", "maryam.aslam@gmail.com", "Maryam@2026", "donor",
+     "0345-9988776", "Karachi", "AB+"),
+    ("Hassan Sheikh", "hassan.sheikh@gmail.com", "Hassan@2026", "donor",
+     "0300-5566778", "Faisalabad", "O-"),
+    ("Imran Malik", "imran.malik@gmail.com", "Imran@2026", "recipient",
+     "0312-4455667", "Karachi", None),
+    ("Nadia Hussain", "nadia.hussain@gmail.com", "Nadia@2026", "recipient",
+     "0322-3344556", "Lahore", None),
+]
+
+
+def seed_demo():
+    """Demo accounts + sample data so the site can be presented immediately.
+
+    The first run after this update also rotates every already-created demo
+    account to its own unique password. A marker in app_settings makes that
+    rotation happen only once, so later password changes are not overwritten
+    every time PythonAnywhere reloads the app.
+    """
+    init_db()
+    ids = {}
+    with db() as conn:
+        marker = conn.execute(
+            "SELECT value FROM app_settings WHERE key='unique_demo_credentials_v1'"
+        ).fetchone()
+        rotate_credentials = marker is None
+
+    for name, email, pw, role, phone, city, group in DEMO_USERS:
+        with db() as conn:
+            existing = conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+            if existing and rotate_credentials:
+                conn.execute(
+                    """UPDATE users
+                       SET name=?, password_hash=?, role=?, phone=?, city=?,
+                           blood_group=?, is_active=1, is_verified=1,
+                           verification_code_hash=NULL, verification_expires_at=NULL,
+                           reset_code_hash=NULL, reset_expires_at=NULL
+                       WHERE id=?""",
+                    (name, hash_password(pw), role, phone, city, group, existing["id"]))
+                ids[email] = existing["id"]
+            elif existing:
+                ids[email] = existing["id"]
+            else:
+                cur = conn.execute(
+                    """INSERT INTO users(name,email,password_hash,role,phone,city,
+                           blood_group,is_verified)
+                       VALUES(?,?,?,?,?,?,?,1)""",
+                    (name, email, hash_password(pw), role, phone, city, group))
+                ids[email] = cur.lastrowid
+
+    with db() as conn:
+        if rotate_credentials:
+            conn.execute(
+                """INSERT INTO app_settings(key,value)
+                   VALUES('unique_demo_credentials_v1','done')
+                   ON CONFLICT(key) DO UPDATE SET value='done',
+                       updated_at=datetime('now')""")
         if conn.execute("SELECT COUNT(*) c FROM blood_requests").fetchone()["c"] == 0:
-            soon = (date.today() + timedelta(days=2)).isoformat()
-            later = (date.today() + timedelta(days=6)).isoformat()
-            conn.executemany(
-                """INSERT INTO blood_requests(recipient_id,patient_name,blood_group,units_needed,
-                   hospital,city,urgency,needed_by,contact_phone,notes)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                [(ids["recipient@bloodbridge.local"], "Demo patient", "O-", 2,
-                  "City Hospital (demo)", "Karachi", "urgent", soon, "0300-3333333",
-                  "Sample request created by --seed. Replace with real data."),
-                 (ids["recipient@bloodbridge.local"], "Demo patient 2", "A+", 1,
-                  "General Hospital (demo)", "Lahore", "normal", later, "0300-3333333",
-                  "Sample request created by --seed.")])
-    print("Seeded demo data. Logins: donor@bloodbridge.local / demo1234, "
-          "recipient@bloodbridge.local / demo1234, admin@bloodbridge.local / admin1234")
+            def in_days(days):
+                return (date.today() + timedelta(days=days)).isoformat()
+
+            requests = [
+                (ids["recipient@bloodbridge.local"], "Demo patient", "O-", 2,
+                 "City Hospital (demo)", "Karachi", "urgent", in_days(1),
+                 "0300-3333333", "Sample request created by --seed."),
+                (ids["recipient@bloodbridge.local"], "Demo patient 2", "A+", 1,
+                 "General Hospital (demo)", "Lahore", "normal", in_days(5),
+                 "0300-3333333", "Sample request created by --seed."),
+                (ids["imran.malik@gmail.com"], "Ahmed Malik", "B+", 2,
+                 "Aga Khan Hospital", "Karachi", "urgent", in_days(2),
+                 "0312-4455667", "Please contact the family before visiting."),
+                (ids["imran.malik@gmail.com"], "Zainab Malik", "O+", 1,
+                 "Jinnah Hospital", "Karachi", "normal", in_days(4),
+                 "0312-4455667", "Replacement donor needed."),
+                (ids["nadia.hussain@gmail.com"], "Omar Hussain", "A-", 3,
+                 "Services Hospital", "Lahore", "critical", in_days(1),
+                 "0322-3344556", "Critical need — please respond quickly."),
+                (ids["nadia.hussain@gmail.com"], "Hira Hussain", "AB+", 1,
+                 "Mayo Hospital", "Lahore", "normal", in_days(5),
+                 "0322-3344556", "Sample request created by --seed."),
+                (ids["ahmed.requester@bloodbridge.local"], "Muhammad Ahmed", "B+", 1,
+                 "City Hospital", "Karachi", "urgent", in_days(1),
+                 "0300-1234567", "Please call before coming to the hospital."),
+            ]
+            request_ids = []
+            for request in requests:
+                cur = conn.execute(
+                    """INSERT INTO blood_requests(recipient_id,patient_name,blood_group,
+                           units_needed,hospital,city,urgency,needed_by,contact_phone,notes)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""", request)
+                request_ids.append(cur.lastrowid)
+            # One sample donor message so a fresh local copy immediately shows
+            # how messages appear on the recipient dashboard.
+            conn.execute(
+                """INSERT OR IGNORE INTO donor_responses(request_id,donor_id,message)
+                   VALUES(?,?,?)""",
+                (request_ids[-1], ids["donor@bloodbridge.local"],
+                 "Assalam-o-Alaikum, I can reach City Hospital by 6 pm. "
+                 "Please call me to confirm."))
+    print("Seeded demo data with unique passwords. Main logins: "
+          "ahmed.requester@bloodbridge.local / AhmedReq@2026, "
+          "donor@bloodbridge.local / Ayesha@2026, "
+          "recipient@bloodbridge.local / Fatima@2026, "
+          "admin@bloodbridge.local / Admin@2026")
 
 
 # ---------------------------------------------------------------- helpers
@@ -450,7 +602,7 @@ def auth_page(kind, user, flash, query=None, error=""):
           <label>Phone <input name="phone" required maxlength="30" placeholder="03xx-xxxxxxx"></label>
           <label>City <input name="city" required maxlength="80"></label>
           <label>Your blood group (needed to donate; optional if you only need blood) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
-          <p class="muted">One account can do both: donate blood and post a blood request. After registering you will verify your account with a 6-digit code.</p>
+          <p class="muted">Email, phone and password must each be unique — if one is already taken, we will tell you. One account can do both: donate blood and post a blood request. After registering you will verify your account with a 6-digit code.</p>
           <button class="btn" type="submit">Register</button>
           <p class="muted">Already registered? <a href="/login">Log in</a></p></form>"""
         return Response(layout("Register", body, user, flash))
@@ -460,7 +612,7 @@ def auth_page(kind, user, flash, query=None, error=""):
       <label>Password <input name="password" type="password" required></label>
       <button class="btn" type="submit">Log in</button>
       <p class="muted">New here? <a href="/register">Create an account</a> ·
-      Registered but not verified? <a href="/verify">Verify your account</a></p></form>"""
+      Registered but not verified? <a href="/verify">Verify your account</a> · <a href="/forgot">Forgot password?</a></p></form>"""
     return Response(layout("Log in", body, user, flash))
 
 
@@ -522,6 +674,34 @@ def donor_detail(user, donor_id, flash):
     return Response(layout(d["name"], body, user, flash))
 
 
+def forgot_page(email="", flash="", error="", demo_code=""):
+    demo = ""
+    if demo_code:
+        demo = ('<div class="notice"><strong>Demo mode:</strong> email sending is not configured '
+                'on this server, so your password reset code is '
+                '<strong class="code">%s</strong>. In production this code is sent to your '
+                'email.</div>' % esc(demo_code))
+    err = '<div class="error">%s</div>' % esc(error) if error else ""
+    body = f"""<h1>Forgot your password?</h1>
+    <p class="muted">Enter your account email. We will create a 6-digit reset code
+    (valid for 15 minutes), then set a new unique password below.</p>{err}{demo}
+    <form class="form" method="post" action="/forgot">
+      <label>Account email <input name="email" type="email" required value="{esc(email)}"></label>
+      <button class="btn" type="submit">Send reset code</button></form>
+    <h2>Reset password</h2>
+    <form class="form" method="post" action="/reset-password">
+      <label>Account email <input name="email" type="email" required value="{esc(email)}"></label>
+      <label>6-digit reset code <input name="code" inputmode="numeric" pattern="[0-9]{{6}}"
+        maxlength="6" required placeholder="123456"></label>
+      <label>New password (8+ characters, must be unique)
+        <input name="password" type="password" required minlength="8"></label>
+      <label>Confirm new password
+        <input name="confirm_password" type="password" required minlength="8"></label>
+      <button class="btn success" type="submit">Set new password</button>
+      <p class="muted">Remembered it? <a href="/login">Log in</a></p></form>"""
+    return Response(layout("Forgot password", body, None, flash))
+
+
 def dashboard(user, csrf, flash):
     if user["role"] == "admin":
         body = """<h1>Admin dashboard</h1><p><a class="btn" href="/admin">Open admin panel</a></p>"""
@@ -542,10 +722,54 @@ def dashboard(user, csrf, flash):
                 ORDER BY CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
                 r.needed_by LIMIT 12""", (user["id"], *groups)).fetchall() if groups else []
         my_offers = conn.execute(
-            """SELECT r.*, u.name AS recipient_name, d.status AS response_status FROM donor_responses d
+            """SELECT r.*, u.name AS recipient_name, d.status AS response_status,
+                      d.message AS donor_message
+               FROM donor_responses d
                JOIN blood_requests r ON r.id=d.request_id
                JOIN users u ON u.id=r.recipient_id WHERE d.donor_id=?
                ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
+        donor_messages = conn.execute(
+            """SELECT d.id AS response_id, d.message, d.status AS response_status,
+                      d.created_at AS message_at,
+                      donor.name AS donor_name, donor.email AS donor_email,
+                      donor.phone AS donor_phone, donor.city AS donor_city,
+                      donor.blood_group AS donor_group,
+                      r.id AS request_id, r.patient_name, r.blood_group,
+                      r.hospital, r.city AS request_city, r.status AS request_status
+               FROM donor_responses d
+               JOIN blood_requests r ON r.id=d.request_id
+               JOIN users donor ON donor.id=d.donor_id
+               WHERE r.recipient_id=? AND d.status IN ('offered','completed')
+               ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
+    messages_by_request = {}
+    for m in donor_messages:
+        messages_by_request.setdefault(m["request_id"], []).append(m)
+
+    message_cards = []
+    for m in donor_messages:
+        message_text = m["message"].strip() if m["message"] else ""
+        if not message_text:
+            message_text = "I can donate. Please contact me."
+        donor_group = ('<span class="blood">%s</span>' % esc(m["donor_group"])) \
+            if m["donor_group"] else ""
+        message_cards.append(
+            """<article class="card message-card">
+              <div class="cardtop">%s<span class="badge ok">%s</span>%s</div>
+              <h3>💬 %s</h3>
+              <p>For patient <strong>%s</strong> · %s · %s</p>
+              <blockquote class="donor-message">“%s”</blockquote>
+              <p>📞 <a href="tel:%s"><strong>%s</strong></a> ·
+                 ✉️ <a href="mailto:%s">%s</a></p>
+              <p class="muted">Donor city: %s · received %s</p>
+              <a class="btn small" href="/requests/%s">Open this request</a>
+            </article>""" % (
+                donor_group, esc(m["response_status"]), status_badge(m["request_status"]),
+                esc(m["donor_name"]), esc(m["patient_name"]), esc(m["hospital"]),
+                esc(m["request_city"]), esc(message_text), esc(m["donor_phone"]),
+                esc(m["donor_phone"]), esc(m["donor_email"]), esc(m["donor_email"]),
+                esc(m["donor_city"]), esc(m["message_at"]), m["request_id"]))
+    message_rows = "".join(message_cards)
+
     req_cards = []
     for r in my_requests:
         quick_form = ""
@@ -556,12 +780,20 @@ def dashboard(user, csrf, flash):
                 '<input type="hidden" name="status" value="fulfilled">'
                 '<button class="btn small success" type="submit">'
                 "✅ Mark fulfilled</button></form>" % (r["id"], esc(csrf)))
+        previews = []
+        for m in messages_by_request.get(r["id"], [])[:3]:
+            text = m["message"].strip() if m["message"] else "I can donate. Please contact me."
+            previews.append(
+                '<p class="message-preview">💬 <strong>%s:</strong> “%s”</p>'
+                % (esc(m["donor_name"]), esc(text)))
+        preview_html = "".join(previews)
         req_cards.append(
             f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
             <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
             {status_badge(r['status'])}</div>
             <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
             <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
+            {preview_html}
             <a class="btn small" href="/requests/{r['id']}">Manage</a> {quick_form}</article>""")
     req_rows = "".join(req_cards)
     nxt = next_eligible_date(user["last_donation_date"])
@@ -574,6 +806,8 @@ def dashboard(user, csrf, flash):
     <p><a class="btn" href="/requests/new">+ Post a blood request</a>
        <a class="btn alt" href="/donors">Search donors</a>
        <a class="btn alt" href="/profile">Update profile / availability</a></p>
+    <h2>💬 Messages from donors ({len(donor_messages)})</h2>
+    <section class="grid">{message_rows or '<p class="muted">No donor messages yet. When a donor clicks “I can donate” and writes a message, it will appear here with their phone number and email.</p>'}</section>
     <h2>My blood requests</h2>
     <section class="grid">{req_rows or '<p class="muted">No requests yet. Need blood for yourself or family? Post a request above — you do not need a second account.</p>'}</section>
     <h2>Requests you can help with</h2>
@@ -611,7 +845,7 @@ def request_detail(user, csrf, request_id, flash):
         if not r:
             return Response(layout("Not found", "<h1>Request not found</h1>", user), "404 Not Found")
         responses = conn.execute(
-            """SELECT d.*, u.name, u.phone, u.blood_group, u.city FROM donor_responses d
+            """SELECT d.*, u.name, u.email, u.phone, u.blood_group, u.city FROM donor_responses d
                JOIN users u ON u.id=d.donor_id WHERE d.request_id=? ORDER BY d.created_at""",
             (request_id,)).fetchall()
         groups = compatible_donor_groups(r["blood_group"])
@@ -656,9 +890,9 @@ def request_detail(user, csrf, request_id, flash):
     owner_html = ""
     if is_owner:
         resp = "".join(
-            f"""<article class="card"><h3>{esc(x['name'])} <span class="blood">{esc(x['blood_group'])}</span></h3>
+            f"""<article class="card message-card"><h3>💬 {esc(x['name'])} <span class="blood">{esc(x['blood_group'])}</span></h3>
             <p>{esc(x['city'])} · 📞 {esc(x['phone'])} · {esc(x['status'])}</p>
-            <p class="muted">{esc(x['message'])}</p></article>""" for x in responses)
+            <blockquote class="donor-message">“{esc(x['message'] or 'I can donate. Please contact me.')}”</blockquote></article>""" for x in responses)
         donor_cards = "".join(donor_card(d, show_phone=True) for d in donors)
         quick = ""
         if r["status"] == "open":
@@ -713,7 +947,16 @@ def profile_page(user, csrf, flash):
         value="{esc(user['last_donation_date'] or '')}"></label>
       <label class="check"><input type="checkbox" name="is_available" value="1"
         {'checked' if user['is_available'] else ''}> I am available to donate</label>
-      <button class="btn" type="submit">Save profile</button></form>"""
+      <button class="btn" type="submit">Save profile</button></form>
+    <h2>Change password</h2>
+    <form class="form" method="post" action="/profile/password">
+      <input type="hidden" name="csrf" value="{esc(csrf)}">
+      <label>Current password <input name="current_password" type="password" required></label>
+      <label>New password (8+ characters, must be unique)
+        <input name="password" type="password" required minlength="8"></label>
+      <label>Confirm new password
+        <input name="confirm_password" type="password" required minlength="8"></label>
+      <button class="btn success" type="submit">Change password</button></form>"""
     return Response(layout("Profile", body, user, flash))
 
 
@@ -836,6 +1079,54 @@ def application(environ, start_response):
                     resp = verify_page(email, error="That code has expired. Use Resend code below.")
                 else:
                     resp = verify_page(email, error="Incorrect code. Check it and try again.")
+        elif method == "GET" and path == "/forgot":
+            resp = forgot_page(first(query, "email"), flash)
+        elif method == "POST" and path == "/forgot":
+            email = first(form, "email").strip().lower()
+            with db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+            if not row:
+                resp = forgot_page(email, error="No account found for that email. Check the email or register first.")
+            else:
+                code, emailed = make_reset_code(row["id"], email)
+                resp = forgot_page(email, flash="Reset code created. Enter it below with your new password.",
+                                   demo_code="" if emailed else code)
+        elif method == "POST" and path == "/reset-password":
+            email = first(form, "email").strip().lower()
+            code = first(form, "code").strip()
+            new_password = first(form, "password")
+            with db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+            if not row:
+                resp = forgot_page(email, error="No account found for that email.")
+            elif len(new_password) < 8:
+                resp = forgot_page(email, error="Password must be at least 8 characters.")
+            elif new_password != first(form, "confirm_password"):
+                resp = forgot_page(email, error="Passwords do not match. Type the same password twice.")
+            elif password_taken(new_password, exclude_id=row["id"]):
+                resp = forgot_page(email, error="This password is already taken. Choose a different, unique password.")
+            else:
+                ok = bool(row["reset_code_hash"]) and hmac.compare_digest(
+                    hashlib.sha256(code.encode()).hexdigest(), row["reset_code_hash"])
+                expired = True
+                if row["reset_expires_at"]:
+                    try:
+                        expired = datetime.fromisoformat(row["reset_expires_at"]) < datetime.now(timezone.utc)
+                    except ValueError:
+                        expired = True
+                if ok and expired:
+                    resp = forgot_page(email, error="That reset code has expired. Request a new code above.")
+                elif not ok:
+                    resp = forgot_page(email, error="Incorrect reset code. Check it and try again.")
+                else:
+                    with db() as conn:
+                        conn.execute(
+                            """UPDATE users SET password_hash=?, is_verified=1,
+                               reset_code_hash=NULL, reset_expires_at=NULL WHERE id=?""",
+                            (hash_password(new_password), row["id"]))
+                        conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
+                    resp = redirect("/login?msg=" + quote(
+                        "Password changed successfully. Log in with your new password."))
         elif method == "POST" and path == "/register":
             role = first(form, "role")
             group = first(form, "blood_group") or None
@@ -856,6 +1147,12 @@ def application(environ, start_response):
                 error = "Donors must select a blood group."
             elif not all(first(form, k) for k in ("name", "phone", "city")):
                 error = "Name, phone and city are required."
+            elif email_taken(email):
+                error = "This email already has an account. Log in instead, or use Forgot password."
+            elif phone_taken(first(form, "phone")):
+                error = "This phone number is already taken by another account. Use a different number."
+            elif password_taken(password):
+                error = "This password is already taken. Choose a different, unique password."
             if error:
                 resp = auth_page("register", user, "", error=error)
             else:
@@ -867,7 +1164,7 @@ def application(environ, start_response):
                     resp = verify_page(email, flash="Account created. Verify it to finish registration.",
                                        demo_code="" if emailed else code)
                 except sqlite3.IntegrityError:
-                    resp = auth_page("register", user, "", error="That email is already registered. Log in instead.")
+                    resp = auth_page("register", user, "", error="This email already has an account. Log in instead, or use Forgot password.")
         elif method == "POST" and path == "/login":
             with db() as conn:
                 row = conn.execute("SELECT * FROM users WHERE email=?",
@@ -898,7 +1195,10 @@ def application(environ, start_response):
                 resp = redirect("/login")
             else:
                 group = first(form, "blood_group") or None
-                if group is not None and group not in BLOOD_GROUPS:
+                if phone_taken(first(form, "phone"), exclude_id=user["id"]):
+                    resp = redirect("/profile?msg=" + quote(
+                        "This phone number is already taken by another account."))
+                elif group is not None and group not in BLOOD_GROUPS:
                     resp = redirect("/profile?msg=" + quote("Choose a valid blood group."))
                 else:
                     with db() as conn:
@@ -909,6 +1209,23 @@ def application(environ, start_response):
                              first(form, "last_donation_date") or None,
                              1 if first(form, "is_available") else 0, user["id"]))
                     resp = redirect("/dashboard?msg=" + quote("Profile saved."))
+        elif method == "POST" and path == "/profile/password":
+            if not user or not check_csrf():
+                resp = redirect("/login")
+            elif not verify_password(first(form, "current_password"), user["password_hash"]):
+                resp = redirect("/profile?msg=" + quote("Current password is incorrect."))
+            elif len(first(form, "password")) < 8:
+                resp = redirect("/profile?msg=" + quote("Password must be at least 8 characters."))
+            elif first(form, "password") != first(form, "confirm_password"):
+                resp = redirect("/profile?msg=" + quote("Passwords do not match."))
+            elif password_taken(first(form, "password"), exclude_id=user["id"]):
+                resp = redirect("/profile?msg=" + quote(
+                    "This password is already taken. Choose a different, unique password."))
+            else:
+                with db() as conn:
+                    conn.execute("UPDATE users SET password_hash=? WHERE id=?",
+                                 (hash_password(first(form, "password")), user["id"]))
+                resp = redirect("/profile?msg=" + quote("Password changed successfully."))
         elif method == "GET" and path == "/requests/new":
             if not user:
                 resp = redirect("/login?msg=" + quote("Log in to request blood."))
@@ -964,7 +1281,7 @@ def application(environ, start_response):
                            ON CONFLICT(request_id,donor_id) DO UPDATE SET
                            message=excluded.message,status='offered'""",
                         (request_id, user["id"], first(form, "message")))
-                resp = redirect(f"/requests/{request_id}?msg=" + quote("Thank you! The recipient can now see your offer and phone number."))
+                resp = redirect(f"/requests/{request_id}?msg=" + quote("Thank you! The recipient can now see your message, offer and phone number on their dashboard."))
             elif action == "withdraw" and user["role"] != "admin":
                 with db() as conn:
                     conn.execute("UPDATE donor_responses SET status='withdrawn' WHERE request_id=? AND donor_id=?",

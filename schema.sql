@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS users (
     is_verified INTEGER NOT NULL DEFAULT 1 CHECK (is_verified IN (0, 1)),
     verification_code_hash TEXT,
     verification_expires_at TEXT,
+    reset_code_hash TEXT,
+    reset_expires_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -52,6 +54,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     csrf_token TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_role_blood_city ON users(role, blood_group, city);
