@@ -48,7 +48,8 @@ Then open **http://127.0.0.1:8000** in your browser. Press `Ctrl+C` to stop.
 
 ## Features
 
-- Register / log in / log out (passwords hashed with PBKDF2, sessions in the database, CSRF protection on forms)
+- Register with confirm-password + phone validation, then verify the account with a 6-digit code (emailed when SMTP env vars are set; shown on screen in demo mode). Log in / log out with hashed passwords (PBKDF2), database sessions, CSRF protection
+- Request page shows a clear "How to help" contact section: logged-in donors see the contact number (tap-to-call) and can offer; visitors are guided to log in/register as donors
 - Donor search by blood group, by **compatibility** for a patient's group, and by city
 - Blood compatibility logic (e.g. O− is the universal donor, AB+ the universal recipient)
 - Post, view, filter blood requests (group / urgency / city); urgency badges: normal, urgent, critical

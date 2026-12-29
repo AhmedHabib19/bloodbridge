@@ -33,3 +33,26 @@ input,select,textarea{font:inherit;padding:.6rem .75rem;border:1px solid #d9c3bf
 .tablewrap{overflow-x:auto;background:#fff;border:1px solid var(--line);border-radius:16px;margin-bottom:2rem}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.7rem .9rem;border-bottom:1px solid var(--line);white-space:nowrap}
 a{color:var(--red)}
+
+/* --- hover animations (slight lift + shadow) --- */
+.btn{transition:transform .18s ease,box-shadow .18s ease,background-color .18s ease,color .18s ease}
+.btn:hover{transform:translateY(-2px);box-shadow:0 8px 18px rgba(200,30,43,.28);background:#a81624}
+.btn.alt:hover{background:var(--red);color:#fff!important}
+.btn:active{transform:translateY(0);box-shadow:0 3px 8px rgba(200,30,43,.25)}
+nav a{transition:color .15s ease}
+nav a:hover{color:var(--red);text-decoration:underline;text-underline-offset:4px}
+.card,.stats div{transition:transform .18s ease,box-shadow .18s ease}
+.card:hover,.stats div:hover{transform:translateY(-3px);box-shadow:0 10px 24px rgba(127,18,32,.14)}
+input,select,textarea{transition:border-color .15s ease,box-shadow .15s ease}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--red);box-shadow:0 0 0 3px rgba(200,30,43,.15)}
+.contact{border-left:6px solid var(--red)}
+.contact h2{margin:.2rem 0}
+.code{font-size:1.4rem;letter-spacing:.25rem;color:var(--red)}
+@media (prefers-reduced-motion:reduce){.btn,.card,.stats div,nav a{transition:none}.btn:hover,.card:hover,.stats div:hover{transform:none}}
+.badge.vacant{background:#dcfce7;color:#166534;border:1px solid #86efac}
+.badge.fulfilled{background:#15803d;color:#fff}
+.badge.cancelled{background:#e5e7eb;color:#6b7280}
+.statusbanner{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;border-radius:12px;padding:.8rem 1rem;margin:.8rem 0;background:#fff;border:1px solid var(--line)}
+.statusbanner.vacant{border-left:6px solid #22c55e;background:#f0fdf4}
+.statusbanner.fulfilled{border-left:6px solid #15803d;background:#dcfce7}
+.statusbanner.cancelled{border-left:6px solid #9ca3af;background:#f3f4f6;color:#6b7280}

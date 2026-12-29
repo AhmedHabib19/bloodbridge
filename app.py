@@ -75,6 +75,15 @@ def init_db(path=None):
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.executescript((BASE / "schema.sql").read_text(encoding="utf-8"))
+        # Migration for databases created before account verification existed:
+        # existing users stay verified (DEFAULT 1), new registrations must verify.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+        if "is_verified" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 1")
+        if "verification_code_hash" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN verification_code_hash TEXT")
+        if "verification_expires_at" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN verification_expires_at TEXT")
     admin_email = os.environ.get("BLOODBRIDGE_ADMIN_EMAIL")
     admin_password = os.environ.get("BLOODBRIDGE_ADMIN_PASSWORD")
     if admin_email and admin_password:
@@ -97,18 +106,52 @@ def verify_password(password, stored):
         return False
 
 
-def create_user(name, email, password, role, phone, city, blood_group, ignore_existing=False):
+def create_user(name, email, password, role, phone, city, blood_group, ignore_existing=False, verified=True):
     with db() as conn:
         try:
             cur = conn.execute(
-                "INSERT INTO users(name,email,password_hash,role,phone,city,blood_group) VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO users(name,email,password_hash,role,phone,city,blood_group,is_verified) VALUES(?,?,?,?,?,?,?,?)",
                 (name.strip(), email.strip().lower(), hash_password(password), role,
-                 phone.strip(), city.strip(), blood_group))
+                 phone.strip(), city.strip(), blood_group, 1 if verified else 0))
             return cur.lastrowid
         except sqlite3.IntegrityError:
             if ignore_existing:
                 return None
             raise
+
+
+def make_verification_code(user_id, email):
+    """Create a 6-digit verification code (valid 15 minutes).
+
+    If SMTP settings are configured via environment variables
+    (BLOODBRIDGE_SMTP_HOST / _USER / _PASSWORD / _FROM), the code is emailed.
+    Otherwise (classroom/demo mode) the code is returned so the page can show it.
+    Returns (code, emailed_bool).
+    """
+    code = f"{secrets.randbelow(900000) + 100000}"
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+    with db() as conn:
+        conn.execute(
+            "UPDATE users SET verification_code_hash=?, verification_expires_at=? WHERE id=?",
+            (hashlib.sha256(code.encode()).hexdigest(), expires, user_id))
+    host = os.environ.get("BLOODBRIDGE_SMTP_HOST")
+    if host:
+        try:
+            import smtplib
+            from email.message import EmailMessage
+            msg = EmailMessage()
+            msg["Subject"] = "Your BloodBridge verification code"
+            msg["From"] = os.environ.get("BLOODBRIDGE_SMTP_FROM", os.environ.get("BLOODBRIDGE_SMTP_USER", ""))
+            msg["To"] = email
+            msg.set_content(f"Welcome to BloodBridge! Your verification code is {code}. It expires in 15 minutes.")
+            with smtplib.SMTP(host, int(os.environ.get("BLOODBRIDGE_SMTP_PORT", "587")), timeout=10) as smtp:
+                smtp.starttls()
+                smtp.login(os.environ["BLOODBRIDGE_SMTP_USER"], os.environ["BLOODBRIDGE_SMTP_PASSWORD"])
+                smtp.send_message(msg)
+            return code, True
+        except Exception as exc:
+            print(f"Verification email failed: {exc!r}")
+    return code, False
 
 
 def seed_demo():
@@ -221,15 +264,31 @@ def options(values, selected="", labels=None):
     return "".join(out)
 
 
+
+def status_label(status):
+    """Clear vacancy status shown everywhere a request appears."""
+    return {
+        "open": ("vacant", "🟢 Vacant — donor needed"),
+        "fulfilled": ("fulfilled", "✅ Fulfilled — blood received"),
+        "cancelled": ("cancelled", "✖ Cancelled"),
+    }.get(status, ("", status))
+
+
+def status_badge(status):
+    cls, label = status_label(status)
+    return f'<span class="badge {cls}">{label}</span>'
+
+
 def request_card(r, user=None):
     urgency = esc(r["urgency"])
     return f"""<article class="card request">
       <div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
-      <span class="badge {urgency}">{urgency}</span><span class="badge">{esc(r['status'])}</span></div>
+      <span class="badge {urgency}">{urgency}</span>{status_badge(r["status"])}</div>
       <h3>{esc(r['units_needed'])} unit(s) needed in {esc(r['city'])}</h3>
-      <p>{esc(r['hospital'])} · needed by <strong>{esc(r['needed_by'])}</strong></p>
+      <p>Patient: <strong>{esc(r['patient_name'])}</strong> · requested by {esc(r['recipient_name'])}</p>
+    <p>{esc(r['hospital'])} · needed by <strong>{esc(r['needed_by'])}</strong></p>
       <p class="muted">{esc(r['notes'][:140])}</p>
-      <a class="btn small" href="/requests/{r['id']}">View request</a></article>"""
+      <a class="btn small" href="/requests/{r['id']}">{"🩸 Donate / contact" if r["status"]=="open" else "View request"}</a></article>"""
 
 
 def donor_card(d, show_phone=False):
@@ -255,9 +314,10 @@ def home(user, flash):
                 "SELECT COUNT(*) c FROM blood_requests WHERE status='fulfilled'").fetchone()["c"],
         }
         urgent = conn.execute(
-            """SELECT * FROM blood_requests WHERE status='open'
-               ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
-                        needed_by LIMIT 6""").fetchall()
+            """SELECT r.*, u.name AS recipient_name FROM blood_requests r
+               JOIN users u ON u.id=r.recipient_id WHERE r.status='open'
+               ORDER BY CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                        r.needed_by LIMIT 6""").fetchall()
     cards = "".join(request_card(r, user) for r in urgent) or \
         '<p class="muted">No open requests yet. Register as a recipient to post the first one.</p>'
     body = f"""<section class="hero"><h1>One donation can bridge the gap.</h1>
@@ -316,24 +376,31 @@ def donors_page(user, query, flash):
 
 def requests_page(user, query, flash):
     group, city, urgency = first(query, "blood_group"), first(query, "city"), first(query, "urgency")
-    sql = "SELECT * FROM blood_requests WHERE status='open'"
+    status = first(query, "status", "all")
+    sql = """SELECT r.*, u.name AS recipient_name FROM blood_requests r
+             JOIN users u ON u.id=r.recipient_id WHERE 1=1"""
     params = []
+    if status in ("open", "fulfilled", "cancelled"):
+        sql += " AND r.status=?"; params.append(status)
     if group in BLOOD_GROUPS:
-        sql += " AND blood_group=?"; params.append(group)
+        sql += " AND r.blood_group=?"; params.append(group)
     if city:
-        sql += " AND city LIKE ?"; params.append(f"%{city}%")
+        sql += " AND r.city LIKE ?"; params.append(f"%{city}%")
     if urgency in ("normal", "urgent", "critical"):
-        sql += " AND urgency=?"; params.append(urgency)
-    sql += """ ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
-               needed_by LIMIT 100"""
+        sql += " AND r.urgency=?"; params.append(urgency)
+    sql += """ ORDER BY CASE r.status WHEN 'open' THEN 0 WHEN 'fulfilled' THEN 1 ELSE 2 END,
+               CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+               r.needed_by LIMIT 100"""
     with db() as conn:
         rows = conn.execute(sql, params).fetchall()
-    cards = "".join(request_card(r, user) for r in rows) or '<p class="muted">No open requests match.</p>'
+    cards = "".join(request_card(r, user) for r in rows) or '<p class="muted">No requests match.</p>'
     body = f"""<h1>Blood requests</h1>
     <form class="filters" method="get" action="/requests">
       <label>Blood group <select name="blood_group"><option value="">Any</option>{options(BLOOD_GROUPS, group)}</select></label>
       <label>Urgency <select name="urgency"><option value="">Any</option>{options(['critical','urgent','normal'], urgency)}</select></label>
       <label>City <input name="city" value="{esc(city)}"></label>
+      <label>Status <select name="status">{options(['all','open','fulfilled','cancelled'], status,
+        {'all':'All','open':'🟢 Vacant — donor needed','fulfilled':'✅ Fulfilled','cancelled':'✖ Cancelled'})}</select></label>
       <button class="btn" type="submit">Filter</button></form>
     <section class="grid">{cards}</section>"""
     return Response(layout("Blood requests", body, user, flash))
@@ -349,9 +416,11 @@ def auth_page(kind, user, flash, query=None, error=""):
           <label>Full name <input name="name" required maxlength="120"></label>
           <label>Email <input name="email" type="email" required></label>
           <label>Password (8+ characters) <input name="password" type="password" required minlength="8"></label>
+          <label>Confirm password <input name="confirm_password" type="password" required minlength="8"></label>
           <label>Phone <input name="phone" required maxlength="30" placeholder="03xx-xxxxxxx"></label>
           <label>City <input name="city" required maxlength="80"></label>
           <label>Blood group (donors) <select name="blood_group"><option value="">Select…</option>{options(BLOOD_GROUPS)}</select></label>
+          <p class="muted">After registering you will verify your account with a 6-digit code.</p>
           <button class="btn" type="submit">Register</button>
           <p class="muted">Already registered? <a href="/login">Log in</a></p></form>"""
         return Response(layout("Register", body, user, flash))
@@ -360,8 +429,27 @@ def auth_page(kind, user, flash, query=None, error=""):
       <label>Email <input name="email" type="email" required></label>
       <label>Password <input name="password" type="password" required></label>
       <button class="btn" type="submit">Log in</button>
-      <p class="muted">New here? <a href="/register">Create an account</a></p></form>"""
+      <p class="muted">New here? <a href="/register">Create an account</a> ·
+      Registered but not verified? <a href="/verify">Verify your account</a></p></form>"""
     return Response(layout("Log in", body, user, flash))
+
+
+
+def verify_page(email="", flash="", error="", demo_code=""):
+    demo = (f'<div class="notice"><strong>Demo mode:</strong> email sending is not configured '
+            f'on this server, so your verification code is <strong class="code">{esc(demo_code)}</strong>. '
+            f'In production this code is sent to your email.</div>') if demo_code else ""
+    body = f"""<h1>Verify your account</h1>
+    <p class="muted">Enter the 6-digit verification code for your account. It expires in 15 minutes.</p>
+    {f'<div class="error">{esc(error)}</div>' if error else ''}{demo}
+    <form class="form" method="post" action="/verify">
+      <label>Email <input name="email" type="email" required value="{esc(email)}"></label>
+      <label>6-digit code <input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" required placeholder="123456"></label>
+      <button class="btn" type="submit">Verify account</button></form>
+    <form class="form" method="post" action="/verify/resend" style="margin-top:1rem">
+      <label>Email for a new code <input name="email" type="email" required value="{esc(email)}"></label>
+      <button class="btn alt" type="submit">Resend code</button></form>"""
+    return Response(layout("Verify account", body, None, flash))
 
 
 def dashboard(user, csrf, flash):
@@ -370,13 +458,15 @@ def dashboard(user, csrf, flash):
             groups = [g for g in BLOOD_GROUPS if can_donate(user["blood_group"], g)] \
                 if user["blood_group"] else []
             matching = conn.execute(
-                f"""SELECT * FROM blood_requests WHERE status='open'
-                    AND blood_group IN ({','.join('?' * len(groups)) or "''"})
-                    ORDER BY CASE urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
-                    needed_by LIMIT 12""", groups).fetchall() if groups else []
+                f"""SELECT r.*, u.name AS recipient_name FROM blood_requests r
+                    JOIN users u ON u.id=r.recipient_id WHERE r.status='open'
+                    AND r.blood_group IN ({','.join('?' * len(groups)) or "''"})
+                    ORDER BY CASE r.urgency WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END,
+                    r.needed_by LIMIT 12""", groups).fetchall() if groups else []
             mine = conn.execute(
-                """SELECT r.*, d.status AS response_status FROM donor_responses d
-                   JOIN blood_requests r ON r.id=d.request_id WHERE d.donor_id=?
+                """SELECT r.*, u.name AS recipient_name, d.status AS response_status FROM donor_responses d
+                   JOIN blood_requests r ON r.id=d.request_id
+                   JOIN users u ON u.id=r.recipient_id WHERE d.donor_id=?
                    ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
             nxt = next_eligible_date(user["last_donation_date"])
             body = f"""<h1>Donor dashboard</h1>
@@ -397,7 +487,7 @@ def dashboard(user, csrf, flash):
             rows = "".join(
                 f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
                 <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
-                <span class="badge">{esc(r['status'])}</span></div>
+                {status_badge(r['status'])}</div>
                 <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
                 <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
                 <a class="btn small" href="/requests/{r['id']}">Manage</a></article>""" for r in mine)
@@ -463,13 +553,27 @@ def request_detail(user, csrf, request_id, flash):
             if not is_eligible_today(user):
                 nxt = next_eligible_date(user["last_donation_date"])
                 warn += f'<p class="error">You may not be eligible yet{f" (next eligible {nxt.isoformat()})" if nxt else ""}. Please confirm with the blood bank.</p>'
-            actions = f"""{warn}<form class="form" method="post" action="/requests/{r['id']}/respond">
+            actions = f"""<div class="notice contact"><h2>How to help</h2>
+              <p>Contact <strong>{esc(r['recipient_name'])}</strong> (for patient {esc(r['patient_name'])})
+              at <a href="tel:{esc(r['contact_phone'])}"><strong>📞 {esc(r['contact_phone'])}</strong></a>,
+              or offer below and the recipient will see your name and phone number.</p></div>
+              {warn}<form class="form" method="post" action="/requests/{r['id']}/respond">
               <input type="hidden" name="csrf" value="{esc(csrf)}">
               <label>Message to recipient <input name="message" maxlength="300"
                 placeholder="I can reach the hospital by 6 pm"></label>
               <button class="btn" type="submit">🩸 I can donate</button></form>"""
     elif not user:
-        actions = '<p><a class="btn" href="/login">Log in as a donor to respond</a></p>'
+        actions = """<div class="notice contact"><h2>Want to help?</h2>
+          <p>Log in with a <strong>donor account</strong> to see the contact number and offer to donate.
+          Phone numbers are hidden from the public for privacy.</p>
+          <p><a class="btn" href="/login">Log in as a donor</a>
+             <a class="btn alt" href="/register?role=donor">Register as a donor</a></p></div>"""
+    if user and user["role"] == "recipient" and not is_owner:
+        actions = """<div class="notice contact"><h2>Want to help?</h2>
+          <p>You are logged in as a recipient. To contact this patient and offer blood,
+          log out and log in with a <strong>donor account</strong>.</p></div>"""
+    if r["status"] != "open" and not is_owner:
+        actions = f'<div class="notice"><p>This request is <strong>{esc(r["status"])}</strong> and no longer needs donors. Thank you for checking.</p></div>'
     owner_html = ""
     if is_owner:
         resp = "".join(
@@ -489,7 +593,12 @@ def request_detail(user, csrf, request_id, flash):
     <section class="hero small"><span class="blood big">{esc(r['blood_group'])}</span>
     <h1>{esc(r['units_needed'])} unit(s) needed in {esc(r['city'])}</h1>
     <p><span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
-       <span class="badge">{esc(r['status'])}</span></p>
+       {status_badge(r['status'])}</p>
+    <div class="statusbanner {status_label(r['status'])[0]}">
+      <strong>{status_label(r['status'])[1]}</strong>
+      <span>{sum(1 for x in responses if x['status'] in ('offered','completed'))} donor(s) offered ·
+      {esc(r['units_needed'])} unit(s) needed</span></div>
+    <p>Patient: <strong>{esc(r['patient_name'])}</strong> · requested by {esc(r['recipient_name'])}</p>
     <p>{esc(r['hospital'])} · needed by <strong>{esc(r['needed_by'])}</strong></p>
     <p>{esc(r['notes'])}</p></section>{actions}{owner_html}"""
     return Response(layout("Blood request", body, user, flash))
@@ -593,6 +702,40 @@ def application(environ, start_response):
             resp = auth_page("register", user, flash, query)
         elif method == "GET" and path == "/login":
             resp = auth_page("login", user, flash, query)
+        elif method == "GET" and path == "/verify":
+            resp = verify_page(first(query, "email"), flash)
+        elif method == "POST" and path in ("/verify", "/verify/resend"):
+            email = first(form, "email").lower()
+            with db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+            if not row:
+                resp = verify_page(email, error="No account found for that email. Register first.")
+            elif row["is_verified"]:
+                resp = redirect("/login?msg=" + quote("Your account is already verified. Please log in."))
+            elif path == "/verify/resend":
+                code, emailed = make_verification_code(row["id"], email)
+                resp = verify_page(email, flash="A new verification code was created.",
+                                   demo_code="" if emailed else code)
+            else:
+                code = first(form, "code").strip()
+                ok = bool(row["verification_code_hash"]) and hmac.compare_digest(
+                    hashlib.sha256(code.encode()).hexdigest(), row["verification_code_hash"])
+                expired = True
+                if row["verification_expires_at"]:
+                    try:
+                        expired = datetime.fromisoformat(row["verification_expires_at"]) < datetime.now(timezone.utc)
+                    except ValueError:
+                        expired = True
+                if ok and not expired:
+                    with db() as conn:
+                        conn.execute("""UPDATE users SET is_verified=1, verification_code_hash=NULL,
+                                        verification_expires_at=NULL WHERE id=?""", (row["id"],))
+                    resp = redirect("/dashboard?msg=" + quote("Account verified. Welcome to BloodBridge!"),
+                                    [("Set-Cookie", make_session(row["id"]))])
+                elif ok and expired:
+                    resp = verify_page(email, error="That code has expired. Use Resend code below.")
+                else:
+                    resp = verify_page(email, error="Incorrect code. Check it and try again.")
         elif method == "POST" and path == "/register":
             role = first(form, "role")
             group = first(form, "blood_group") or None
@@ -605,6 +748,10 @@ def application(environ, start_response):
                 error = "Enter a valid email address."
             elif len(password) < 8:
                 error = "Password must be at least 8 characters."
+            elif password != first(form, "confirm_password"):
+                error = "Passwords do not match. Type the same password twice."
+            elif len(re.sub(r"\D", "", first(form, "phone"))) < 10:
+                error = "Enter a valid phone number (at least 10 digits)."
             elif role == "donor" and group not in BLOOD_GROUPS:
                 error = "Donors must select a blood group."
             elif not all(first(form, k) for k in ("name", "phone", "city")):
@@ -615,16 +762,23 @@ def application(environ, start_response):
                 try:
                     uid = create_user(first(form, "name"), email, password, role,
                                       first(form, "phone"), first(form, "city"),
-                                      group if role == "donor" else group)
-                    resp = redirect("/dashboard?msg=" + quote("Welcome to BloodBridge!"),
-                                    [("Set-Cookie", make_session(uid))])
+                                      group if role == "donor" else group, verified=False)
+                    code, emailed = make_verification_code(uid, email)
+                    resp = verify_page(email, flash="Account created. Verify it to finish registration.",
+                                       demo_code="" if emailed else code)
                 except sqlite3.IntegrityError:
                     resp = auth_page("register", user, "", error="That email is already registered. Log in instead.")
         elif method == "POST" and path == "/login":
             with db() as conn:
                 row = conn.execute("SELECT * FROM users WHERE email=?",
                                    (first(form, "email").lower(),)).fetchone()
-            if row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]):
+            if row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]) \
+                    and not row["is_verified"]:
+                code, emailed = make_verification_code(row["id"], row["email"])
+                resp = verify_page(row["email"],
+                                   flash="Your account is not verified yet. Enter the verification code to continue.",
+                                   demo_code="" if emailed else code)
+            elif row and row["is_active"] and verify_password(first(form, "password"), row["password_hash"]):
                 resp = redirect("/dashboard", [("Set-Cookie", make_session(row["id"]))])
             else:
                 resp = auth_page("login", user, "", error="Invalid email/password, or the account is blocked.")
@@ -722,9 +876,12 @@ def application(environ, start_response):
                                      (status, request_id))
                         if status == "fulfilled":
                             conn.execute(
+                                """UPDATE donor_responses SET status='completed'
+                                   WHERE request_id=? AND status='offered'""", (request_id,))
+                            conn.execute(
                                 """UPDATE users SET last_donation_date=date('now') WHERE id IN
                                    (SELECT donor_id FROM donor_responses
-                                    WHERE request_id=? AND status='offered')""", (request_id,))
+                                    WHERE request_id=? AND status='completed')""", (request_id,))
                 resp = redirect(f"/requests/{request_id}?msg=" + quote("Status updated."))
             else:
                 resp = redirect("/dashboard?msg=" + quote("That action is not available for your role."))
