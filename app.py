@@ -517,18 +517,24 @@ def dashboard(user, csrf, flash):
                JOIN blood_requests r ON r.id=d.request_id
                JOIN users u ON u.id=r.recipient_id WHERE d.donor_id=?
                ORDER BY d.created_at DESC""", (user["id"],)).fetchall()
-    req_rows = "".join(
-        f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
-        <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
-        {status_badge(r['status'])}</div>
-        <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
-        <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
-        <a class="btn small" href="/requests/{r['id']}">Manage</a>
-        {f"""<form method="post" action="/requests/{r['id']}/status" class="inline">
-          <input type="hidden" name="csrf" value="{esc(csrf)}">
-          <input type="hidden" name="status" value="fulfilled">
-          <button class="btn small success" type="submit">✅ Mark fulfilled</button></form>"""
-         if r['status'] == 'open' else ''}</article>""" for r in my_requests)
+    req_cards = []
+    for r in my_requests:
+        quick_form = ""
+        if r["status"] == "open":
+            quick_form = (
+                '<form method="post" action="/requests/%s/status" class="inline">'
+                '<input type="hidden" name="csrf" value="%s">'
+                '<input type="hidden" name="status" value="fulfilled">'
+                '<button class="btn small success" type="submit">'
+                "✅ Mark fulfilled</button></form>" % (r["id"], esc(csrf)))
+        req_cards.append(
+            f"""<article class="card"><div class="cardtop"><span class="blood">{esc(r['blood_group'])}</span>
+            <span class="badge {esc(r['urgency'])}">{esc(r['urgency'])}</span>
+            {status_badge(r['status'])}</div>
+            <h3>{esc(r['patient_name'])} · {esc(r['city'])}</h3>
+            <p>{esc(r['hospital'])} · needed by {esc(r['needed_by'])} · {r['offers']} donor offer(s)</p>
+            <a class="btn small" href="/requests/{r['id']}">Manage</a> {quick_form}</article>""")
+    req_rows = "".join(req_cards)
     nxt = next_eligible_date(user["last_donation_date"])
     donor_note = (f"""Your group: <span class="blood">{esc(user['blood_group'])}</span>
         · {'Available to donate' if user['is_available'] else 'Not available to donate'}
